@@ -88,14 +88,17 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _configure_runtime_environment(self) -> "Settings":
+        is_vercel = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
+
         # Pick up Neon/Vercel Postgres URL if DATABASE_URL wasn't explicitly set
         if self.database_url == "sqlite:///./ai_job_agent.db":
             pg_url = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL")
             if pg_url:
                 self.database_url = pg_url
+            elif is_vercel:
+                self.database_url = "sqlite:////tmp/ai_job_agent.db"
         self.database_url = _normalize_database_url(self.database_url)
 
-        is_vercel = os.getenv("VERCEL") == "1" or bool(os.getenv("VERCEL_ENV"))
         if is_vercel:
             if self.storage_dir == "./storage":
                 self.storage_dir = "/tmp/storage"
