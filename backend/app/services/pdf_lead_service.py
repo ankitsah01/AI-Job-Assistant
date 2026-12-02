@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -8,13 +9,14 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.ai.base import AIProvider, ExtractedPdfLead, JobAnalysisResult
+from app.ai.base import AIProvider, EmailDraftResult, ExtractedPdfLead, JobAnalysisResult
 from app.ai.claim_validator import ClaimValidationError, validate_email_claims
 from app.ai.gemini_provider import get_ai_provider
 from app.ai.service import build_profile_context
 from app.config import settings
 from app.gmail.sender import send_approved_application
 from app.jobs.verification import (
+    extract_emails_from_text,
     extract_skills_from_text,
     normalize_company_name,
     normalize_job_title,
@@ -26,7 +28,7 @@ from app.models.job import JobOpportunity
 from app.models.pdf_lead import PdfLeadBatch, PdfLeadItem
 from app.models.profile import CandidateProfile
 from app.models.resume import ResumeVersion
-from app.resume.service import get_resume_bytes, validate_and_parse_pdf
+from app.resume.service import extract_rich_lead_pdf, get_resume_bytes
 from app.services.approval_service import SENT_ACTIVE_STATUSES, approve_application
 from app.services.audit_service import log_audit_event
 
@@ -146,6 +148,58 @@ def _refresh_batch_status(batch: PdfLeadBatch) -> None:
         batch.status = "completed"
 
 
+def _fallback_leads_from_emails(extracted_text: str) -> List[ExtractedPdfLead]:
+    """Deterministic fallback when AI returns empty leads despite emails existing in PDF."""
+    emails = extract_emails_from_text(extracted_text)
+    if not emails:
+        return []
+    lines = [ln.strip() for ln in (extracted_text or "").splitlines() if ln.strip()]
+    fallback: List[ExtractedPdfLead] = []
+    for addr in emails:
+        context_lines = [ln for ln in lines if addr in ln.lower()]
+        context = " ".join(context_lines[:2])
+        domain_root = addr.split("@", 1)[1].split(".", 1)[0].replace("-", " ").title()
+        fallback.append(
+            ExtractedPdfLead(
+                company_name=domain_root or "Company",
+                recruiter_name=None,
+                hr_email=addr,
+                job_title="Software Engineer",
+                job_description=context or f"Direct HR contact extracted from uploaded PDF ({addr}).",
+            )
+        )
+    return fallback
+
+
+async def _evaluate_and_draft_lead(
+    sem: asyncio.Semaphore,
+    ai: AIProvider,
+    profile_ctx: Dict[str, Any],
+    lead: ExtractedPdfLead,
+    company_name: str,
+    job_title: str,
+) -> Dict[str, Any]:
+    async with sem:
+        analysis = await _analyze_lead(ai, profile_ctx, lead)
+        description = lead.job_description.strip() or f"Application for {job_title} at {company_name}."
+        job_ctx = {
+            "company_name": company_name,
+            "job_title": job_title,
+            "recruiter_name": lead.recruiter_name,
+            "description": description[:5000],
+            "additional_instructions": lead.additional_instructions,
+            "required_skills": extract_skills_from_text(description),
+        }
+        draft = await ai.draft_email(profile_ctx, job_ctx, analysis)
+        validate_email_claims(
+            draft=draft,
+            profile_context=profile_ctx,
+            company_name=company_name,
+            job_title=job_title,
+        )
+        return {"analysis": analysis, "draft": draft, "description": description}
+
+
 async def _process_leads_batch(
     db: Session,
     filename: str,
@@ -178,6 +232,9 @@ async def _process_leads_batch(
     db.add(batch)
     db.flush()
 
+    ready_for_ai: List[Dict[str, Any]] = []
+    seen_batch_keys = set()
+
     for lead in leads:
         company_name = lead.company_name.strip()[:200] or "Unknown Company"
         job_title = (lead.job_title or "Software Engineer").strip()[:200]
@@ -205,6 +262,25 @@ async def _process_leads_batch(
                     eligibility_reason="Missing or invalid email address, or domain MX check failed.",
                     outcome="invalid_email",
                     detail="Missing or invalid email address, or domain MX check failed.",
+                )
+            )
+            continue
+
+        if (norm_company, norm_title) in seen_batch_keys:
+            batch.skipped_count += 1
+            db.add(
+                PdfLeadItem(
+                    batch_id=batch.id,
+                    company_name=company_name,
+                    recruiter_name=lead.recruiter_name,
+                    hr_email=cleaned_email,
+                    job_title=job_title,
+                    job_description=lead.job_description,
+                    additional_instructions=lead.additional_instructions,
+                    eligibility_status="duplicate",
+                    eligibility_reason="Duplicate company and role within this batch.",
+                    outcome="skipped_duplicate",
+                    detail="Duplicate application within uploaded batch.",
                 )
             )
             continue
@@ -262,115 +338,48 @@ async def _process_leads_batch(
             )
             continue
 
-        try:
-            analysis = await _analyze_lead(ai, profile_ctx, lead)
-            is_eligible = bool(analysis.should_apply and analysis.relevance_score >= 50)
-            eligibility_status = "eligible" if is_eligible else "ineligible"
-
-            job = JobOpportunity(
-                company_name=company_name,
-                normalized_company=norm_company,
-                job_title=job_title,
-                normalized_job_title=norm_title,
-                description=lead.job_description.strip() or f"Application for {job_title} at {company_name}.",
-                required_skills=extract_skills_from_text(lead.job_description),
-                job_url=f"pdf-upload://{batch.id}/{norm_company.replace(' ', '-')}",
-                source_type="pdf_upload",
-                hr_email=cleaned_email,
-                contact_source=f"Uploaded Lead: {batch.filename}",
-                contact_verification_status=verification_status,
-                mx_valid=mx_valid,
-                status=ApplicationStatus.ANALYZED.value,
-                relevance_score=analysis.relevance_score,
-                matched_skills=analysis.matched_skills,
-                missing_skills=analysis.missing_skills,
-                experience_compatibility=analysis.experience_compatibility,
-                location_compatibility=analysis.location_compatibility,
-                ai_recommendation=analysis.recommendation,
-            )
-            db.add(job)
-            db.flush()
-
-            job_ctx = {
+        seen_batch_keys.add((norm_company, norm_title))
+        ready_for_ai.append(
+            {
+                "lead": lead,
                 "company_name": company_name,
                 "job_title": job_title,
-                "recruiter_name": lead.recruiter_name,
-                "description": job.description[:5000],
-                "additional_instructions": lead.additional_instructions,
-                "required_skills": job.required_skills,
+                "norm_company": norm_company,
+                "norm_title": norm_title,
+                "cleaned_email": cleaned_email,
+                "verification_status": verification_status,
+                "mx_valid": mx_valid,
             }
-            draft = await ai.draft_email(profile_ctx, job_ctx, analysis)
-            validate_email_claims(
-                draft=draft,
-                profile_context=profile_ctx,
-                company_name=company_name,
-                job_title=job_title,
-            )
+        )
 
-            initial_app_status = (
-                ApplicationStatus.PENDING_APPROVAL.value
-                if is_eligible
-                else ApplicationStatus.SAVED_FOR_LATER.value
+    sem = asyncio.Semaphore(4)
+    ai_results = await asyncio.gather(
+        *[
+            _evaluate_and_draft_lead(
+                sem=sem,
+                ai=ai,
+                profile_ctx=profile_ctx,
+                lead=entry["lead"],
+                company_name=entry["company_name"],
+                job_title=entry["job_title"],
             )
-            app_record = Application(
-                job_id=job.id,
-                company_name=company_name,
-                normalized_company=norm_company,
-                job_title=job_title,
-                normalized_job_title=norm_title,
-                recipient_email=cleaned_email,
-                contact_verification_status=verification_status,
-                email_subject=draft.subject.strip(),
-                email_body=draft.body.strip(),
-                resume_id=selected_resume.id if selected_resume else None,
-                status=initial_app_status,
-            )
-            db.add(app_record)
-            job.status = initial_app_status
-            db.flush()
+            for entry in ready_for_ai
+        ],
+        return_exceptions=True,
+    )
 
-            item = PdfLeadItem(
-                batch_id=batch.id,
-                company_name=company_name,
-                recruiter_name=lead.recruiter_name,
-                hr_email=cleaned_email,
-                job_title=job_title,
-                job_description=lead.job_description,
-                additional_instructions=lead.additional_instructions,
-                job_id=job.id,
-                application_id=app_record.id,
-                relevance_score=analysis.relevance_score,
-                matched_skills=analysis.matched_skills,
-                missing_skills=analysis.missing_skills,
-                eligibility_status=eligibility_status,
-                eligibility_reason=analysis.recommendation,
-                outcome="drafted" if is_eligible else "not_eligible",
-                detail=(
-                    None
-                    if is_eligible
-                    else f"Not recommended ({analysis.relevance_score}/100): {analysis.recommendation}"
-                ),
-            )
-            db.add(item)
-            db.flush()
+    for entry, ai_res in zip(ready_for_ai, ai_results):
+        lead = entry["lead"]
+        company_name = entry["company_name"]
+        job_title = entry["job_title"]
+        norm_company = entry["norm_company"]
+        norm_title = entry["norm_title"]
+        cleaned_email = entry["cleaned_email"]
+        verification_status = entry["verification_status"]
+        mx_valid = entry["mx_valid"]
 
-            if is_eligible:
-                batch.drafts_created += 1
-                if auto_send:
-                    _send_lead_item_record(
-                        db,
-                        batch,
-                        item,
-                        app_record,
-                        actor=actor,
-                        http_client=http_client,
-                        mx_checker=mx_checker,
-                    )
-            else:
-                batch.skipped_count += 1
-
-        except (ClaimValidationError, HTTPException, ValueError) as exc:
-            detail_msg = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        if isinstance(ai_res, BaseException):
+            detail_msg = str(ai_res.detail) if isinstance(ai_res, HTTPException) else str(ai_res)
             batch.failed_count += 1
             db.add(
                 PdfLeadItem(
@@ -387,6 +396,99 @@ async def _process_leads_batch(
                     detail=detail_msg,
                 )
             )
+            continue
+
+        analysis: JobAnalysisResult = ai_res["analysis"]
+        draft: EmailDraftResult = ai_res["draft"]
+        description: str = ai_res["description"]
+        is_eligible = bool(analysis.should_apply and analysis.relevance_score >= 50)
+        eligibility_status = "eligible" if is_eligible else "ineligible"
+
+        job = JobOpportunity(
+            company_name=company_name,
+            normalized_company=norm_company,
+            job_title=job_title,
+            normalized_job_title=norm_title,
+            description=description,
+            required_skills=extract_skills_from_text(description),
+            job_url=f"pdf-upload://{batch.id}/{norm_company.replace(' ', '-')}",
+            source_type="pdf_upload",
+            hr_email=cleaned_email,
+            contact_source=f"Uploaded Lead: {batch.filename}",
+            contact_verification_status=verification_status,
+            mx_valid=mx_valid,
+            status=ApplicationStatus.ANALYZED.value,
+            relevance_score=analysis.relevance_score,
+            matched_skills=analysis.matched_skills,
+            missing_skills=analysis.missing_skills,
+            experience_compatibility=analysis.experience_compatibility,
+            location_compatibility=analysis.location_compatibility,
+            ai_recommendation=analysis.recommendation,
+        )
+        db.add(job)
+        db.flush()
+
+        initial_app_status = (
+            ApplicationStatus.PENDING_APPROVAL.value
+            if is_eligible
+            else ApplicationStatus.SAVED_FOR_LATER.value
+        )
+        app_record = Application(
+            job_id=job.id,
+            company_name=company_name,
+            normalized_company=norm_company,
+            job_title=job_title,
+            normalized_job_title=norm_title,
+            recipient_email=cleaned_email,
+            contact_verification_status=verification_status,
+            email_subject=draft.subject.strip(),
+            email_body=draft.body.strip(),
+            resume_id=selected_resume.id if selected_resume else None,
+            status=initial_app_status,
+        )
+        db.add(app_record)
+        job.status = initial_app_status
+        db.flush()
+
+        item = PdfLeadItem(
+            batch_id=batch.id,
+            company_name=company_name,
+            recruiter_name=lead.recruiter_name,
+            hr_email=cleaned_email,
+            job_title=job_title,
+            job_description=lead.job_description,
+            additional_instructions=lead.additional_instructions,
+            job_id=job.id,
+            application_id=app_record.id,
+            relevance_score=analysis.relevance_score,
+            matched_skills=analysis.matched_skills,
+            missing_skills=analysis.missing_skills,
+            eligibility_status=eligibility_status,
+            eligibility_reason=analysis.recommendation,
+            outcome="drafted" if is_eligible else "not_eligible",
+            detail=(
+                None
+                if is_eligible
+                else f"Not recommended ({analysis.relevance_score}/100): {analysis.recommendation}"
+            ),
+        )
+        db.add(item)
+        db.flush()
+
+        if is_eligible:
+            batch.drafts_created += 1
+            if auto_send:
+                _send_lead_item_record(
+                    db,
+                    batch,
+                    item,
+                    app_record,
+                    actor=actor,
+                    http_client=http_client,
+                    mx_checker=mx_checker,
+                )
+        else:
+            batch.skipped_count += 1
 
     _refresh_batch_status(batch)
     db.commit()
@@ -423,20 +525,16 @@ async def process_lead_pdf(
     mx_checker=None,
 ) -> PdfLeadBatch:
     """Parse an uploaded lead PDF, evaluate eligibility, draft personalized emails, and optionally send."""
-    extracted_text, sha256_hash = validate_and_parse_pdf(content)
-    if not extracted_text:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded PDF contains no readable text.",
-        )
+    extracted_text, sha256_hash = extract_rich_lead_pdf(content)
 
     ai = provider or get_ai_provider()
-    extraction = await ai.extract_leads_from_pdf(extracted_text)
+    extraction = await ai.extract_leads_from_pdf(extracted_text, pdf_bytes=content)
+    leads = extraction.leads or _fallback_leads_from_emails(extracted_text)
     return await _process_leads_batch(
         db=db,
         filename=filename,
         sha256_hash=sha256_hash,
-        leads=extraction.leads,
+        leads=leads,
         actor=actor,
         auto_send=auto_send,
         resume_id=resume_id,

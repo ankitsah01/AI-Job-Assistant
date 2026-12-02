@@ -77,7 +77,9 @@ class FakeLeadAIProvider(AIProvider):
             referenced_experience=["DRDO (ISSA)"],
         )
 
-    async def extract_leads_from_pdf(self, document_text: str) -> PdfLeadExtractionResult:
+    async def extract_leads_from_pdf(
+        self, document_text: str, pdf_bytes=None
+    ) -> PdfLeadExtractionResult:
         assert "Acme Cloud" in document_text
         return PdfLeadExtractionResult(
             leads=[
@@ -322,3 +324,54 @@ async def test_manual_leads_eligibility_and_one_by_one_send(db_session, tmp_path
     after_skip = skip_single_lead_item(db=db_session, item_id=items[2].id, actor="ankitraj727706@gmail.com")
     assert after_skip.drafts_created == 0
     assert after_skip.skipped_count == 2
+
+
+class EmptyLeadsAIProvider(FakeLeadAIProvider):
+    async def extract_leads_from_pdf(
+        self, document_text: str, pdf_bytes=None
+    ) -> PdfLeadExtractionResult:
+        return PdfLeadExtractionResult(leads=[])
+
+
+@pytest.mark.anyio
+async def test_process_lead_pdf_regex_fallback_and_mailto_links(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    create_resume_version(
+        db=db_session,
+        actor="ankitraj727706@gmail.com",
+        original_filename="Ankit_Raj_Resume.pdf",
+        content=_make_pdf("Ankit Raj\nJava, Spring Boot, FastAPI, PostgreSQL"),
+        version_name="Backend Resume",
+        category="backend",
+        is_default=True,
+    )
+    db_session.commit()
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Job Sheet\nApply Now")
+    page.insert_link(
+        {
+            "kind": fitz.LINK_URI,
+            "from": fitz.Rect(72, 80, 150, 100),
+            "uri": "mailto:talent@sheetcorp.io",
+        }
+    )
+    pdf_bytes = doc.tobytes()
+
+    batch = await process_lead_pdf(
+        db=db_session,
+        filename="job_sheet.pdf",
+        content=pdf_bytes,
+        actor="ankitraj727706@gmail.com",
+        auto_send=False,
+        provider=EmptyLeadsAIProvider(),
+        mx_checker=lambda domain: domain == "sheetcorp.io",
+    )
+
+    assert batch.total_extracted == 1
+    assert batch.drafts_created == 1
+    items = db_session.scalars(select(PdfLeadItem).where(PdfLeadItem.batch_id == batch.id)).all()
+    assert len(items) == 1
+    assert items[0].hr_email == "talent@sheetcorp.io"
+    assert items[0].eligibility_status == "eligible"

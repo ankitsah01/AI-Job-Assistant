@@ -1,5 +1,6 @@
+import base64
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import HTTPException, status
@@ -49,10 +50,16 @@ class GeminiProvider(AIProvider):
                 json=payload,
             )
 
-    async def _generate_json(self, prompt: str) -> Dict[str, Any]:
+    async def _generate_json(
+        self, prompt: str, extra_parts: Optional[List[Dict[str, Any]]] = None
+    ) -> Any:
         self._ensure_configured()
+        parts: List[Dict[str, Any]] = []
+        if extra_parts:
+            parts.extend(extra_parts)
+        parts.append({"text": prompt})
         payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
+            "contents": [{"parts": parts}],
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "temperature": 0.3,
@@ -138,19 +145,35 @@ class GeminiProvider(AIProvider):
         raw = await self._generate_json(prompt)
         return EmailDraftResult.model_validate(raw)
 
-    async def extract_leads_from_pdf(self, document_text: str) -> PdfLeadExtractionResult:
+    async def extract_leads_from_pdf(
+        self, document_text: str, pdf_bytes: Optional[bytes] = None
+    ) -> PdfLeadExtractionResult:
         prompt = (
-            "Extract ALL job application leads from the following document text.\n"
+            "Extract ALL job application / company leads from the provided PDF document and extracted text.\n"
             "Rules:\n"
-            "- Carefully map each email address to the exact company_name and job_title it belongs to.\n"
+            "- Carefully read tables, spreadsheets, lists, paragraphs, and mailto links.\n"
+            "- Map each HR / recruitment email address to the exact company_name and job_title it belongs to.\n"
+            "- If a row has a company name and email without a specific role, set job_title to 'Software Engineer'.\n"
             "- Extract recruiter_name, job_description, and additional_instructions if present (null or empty if absent).\n"
-            "- Never invent emails, companies, or job details not present in the document.\n"
+            "- Never invent emails or companies not present in the document.\n"
             "- Return ONLY valid JSON with key 'leads': list of objects with keys "
             "company_name (str), recruiter_name (str or null), hr_email (str or null), "
             "job_title (str), job_description (str), additional_instructions (str or null).\n\n"
-            f"Document Text:\n{document_text[:15000]}"
+            f"Extracted Text & Links:\n{document_text[:25000]}"
         )
-        raw = await self._generate_json(prompt)
+        extra_parts = None
+        if pdf_bytes and len(pdf_bytes) <= 4 * 1024 * 1024:
+            extra_parts = [
+                {
+                    "inlineData": {
+                        "mimeType": "application/pdf",
+                        "data": base64.b64encode(pdf_bytes).decode("ascii"),
+                    }
+                }
+            ]
+        raw = await self._generate_json(prompt, extra_parts=extra_parts)
+        if isinstance(raw, list):
+            raw = {"leads": raw}
         return PdfLeadExtractionResult.model_validate(raw)
 
 

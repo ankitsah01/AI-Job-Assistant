@@ -55,6 +55,75 @@ def validate_and_parse_pdf(content: bytes) -> Tuple[str, str]:
     return extracted_text, sha256_hash
 
 
+def extract_rich_lead_pdf(content: bytes) -> Tuple[str, str]:
+    """Validate a lead PDF and extract sorted text, tables, and mailto/http link annotations."""
+    max_bytes = settings.max_resume_size_mb * 1024 * 1024
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"PDF exceeds {settings.max_resume_size_mb} MB limit.",
+        )
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file format. Only valid PDF files are accepted.",
+        )
+
+    sections = []
+    link_emails = []
+    try:
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            if doc.page_count < 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded PDF has no pages.",
+                )
+            for page_idx, page in enumerate(doc, start=1):
+                page_parts = []
+                try:
+                    tables = page.find_tables()
+                    for tbl in tables.tables:
+                        rows = tbl.extract()
+                        for row in rows:
+                            cells = [str(c or "").replace("\n", " ").strip() for c in row]
+                            if any(cells):
+                                page_parts.append(" | ".join(cells))
+                except Exception:
+                    pass
+
+                sorted_text = page.get_text("text", sort=True).strip()
+                if sorted_text:
+                    page_parts.append(sorted_text)
+
+                for link in page.get_links():
+                    uri = str(link.get("uri") or "").strip()
+                    if uri.lower().startswith("mailto:"):
+                        addr = uri[7:].split("?", 1)[0].strip()
+                        if addr and addr not in link_emails:
+                            link_emails.append(addr)
+
+                if page_parts:
+                    sections.append(f"--- Page {page_idx} ---\n" + "\n".join(page_parts))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unable to parse PDF content.",
+        ) from exc
+
+    if link_emails:
+        sections.append("--- Extracted Mailto Links ---\n" + "\n".join(link_emails))
+
+    sha256_hash = hashlib.sha256(content).hexdigest()
+    return "\n\n".join(sections).strip(), sha256_hash
+
+
 def create_resume_version(
     db: Session,
     actor: str,

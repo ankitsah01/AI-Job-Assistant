@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class JobAnalysisResult(BaseModel):
@@ -28,12 +28,27 @@ class EmailDraftResult(BaseModel):
 class ExtractedPdfLead(BaseModel):
     """Single company application lead extracted from an uploaded PDF."""
 
-    company_name: str
+    company_name: str = "Unknown Company"
     recruiter_name: Optional[str] = None
     hr_email: Optional[str] = None
     job_title: str = "Software Engineer"
     job_description: str = ""
     additional_instructions: Optional[str] = None
+
+    @field_validator("company_name", mode="before")
+    @classmethod
+    def _clean_company(cls, v):
+        return str(v).strip() if v else "Unknown Company"
+
+    @field_validator("job_title", mode="before")
+    @classmethod
+    def _clean_title(cls, v):
+        return str(v).strip() if v else "Software Engineer"
+
+    @field_validator("job_description", mode="before")
+    @classmethod
+    def _clean_desc(cls, v):
+        return str(v).strip() if v else ""
 
 
 class PdfLeadExtractionResult(BaseModel):
@@ -55,6 +70,8 @@ class AIProvider(ABC):
     ) -> EmailDraftResult:
         """Generate a personalized job application email strictly grounded in profile data."""
 
-    async def extract_leads_from_pdf(self, document_text: str) -> PdfLeadExtractionResult:
-        """Extract structured company, recruiter, email, and role records from PDF text."""
+    async def extract_leads_from_pdf(
+        self, document_text: str, pdf_bytes: Optional[bytes] = None
+    ) -> PdfLeadExtractionResult:
+        """Extract structured company, recruiter, email, and role records from PDF text or bytes."""
         raise NotImplementedError("extract_leads_from_pdf is not implemented for this provider.")
