@@ -1,7 +1,7 @@
 import hashlib
 import uuid
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 from fastapi import HTTPException, status
@@ -122,6 +122,76 @@ def extract_rich_lead_pdf(content: bytes) -> Tuple[str, str]:
 
     sha256_hash = hashlib.sha256(content).hexdigest()
     return "\n\n".join(sections).strip(), sha256_hash
+
+
+def extract_sheet_rows_from_pdf(content: bytes) -> List[Dict[str, Any]]:
+    """Extract column-separated table/sheet rows with matched mailto/https links from a PDF."""
+    rows_out: List[Dict[str, Any]] = []
+    try:
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            for page in doc:
+                page_links = []
+                for link in page.get_links():
+                    uri = str(link.get("uri") or "").strip()
+                    rect = link.get("from")
+                    if uri and rect is not None:
+                        y_mid = (rect.y0 + rect.y1) / 2.0
+                        page_links.append((y_mid, uri))
+
+                text_dict = page.get_text("dict")
+                raw_lines: List[Tuple[float, List[Tuple[float, str]]]] = []
+                for block in text_dict.get("blocks", []):
+                    if block.get("type") != 0:
+                        continue
+                    for line in block.get("lines", []):
+                        bbox = line.get("bbox") or (0, 0, 0, 0)
+                        y_mid = (bbox[1] + bbox[3]) / 2.0
+                        spans_text = "".join(
+                            str(s.get("text") or "") for s in line.get("spans", [])
+                        ).strip()
+                        if not spans_text:
+                            continue
+                        # Group segments that sit on the same horizontal row (±3.5pt)
+                        placed = False
+                        for row_y, segments in raw_lines:
+                            if abs(row_y - y_mid) <= 3.5:
+                                segments.append((bbox[0], spans_text))
+                                placed = True
+                                break
+                        if not placed:
+                            raw_lines.append((y_mid, [(bbox[0], spans_text)]))
+
+                raw_lines.sort(key=lambda item: item[0])
+                for row_y, segments in raw_lines:
+                    segments.sort(key=lambda s: s[0])
+                    cols: List[str] = []
+                    for _x, seg_text in segments:
+                        cols.append(seg_text)
+                    joined = " | ".join(cols)
+
+                    matched_mailto: Optional[str] = None
+                    matched_url: Optional[str] = None
+                    for ly, uri in page_links:
+                        if abs(ly - row_y) <= 4.0:
+                            if uri.lower().startswith("mailto:") and not matched_mailto:
+                                matched_mailto = uri[7:].split("?", 1)[0].strip().lower()
+                            elif uri.lower().startswith(("http://", "https://")) and not matched_url:
+                                # Ignore generic footer/banner links unless row has Apply/job context
+                                matched_url = uri
+
+                    emails_in_row = extract_emails_from_text(joined)
+                    email = matched_mailto or (emails_in_row[0] if emails_in_row else None)
+                    rows_out.append(
+                        {
+                            "cols": cols,
+                            "raw_text": joined,
+                            "email": email,
+                            "url": matched_url,
+                        }
+                    )
+    except Exception:
+        return []
+    return rows_out
 
 
 def create_resume_version(

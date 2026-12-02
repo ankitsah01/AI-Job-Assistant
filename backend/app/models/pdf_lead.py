@@ -47,6 +47,7 @@ class PdfLeadItem(Base):
     company_name: Mapped[str] = mapped_column(String(200), nullable=False)
     recruiter_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
     hr_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    apply_url: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True)
     job_title: Mapped[str] = mapped_column(String(200), nullable=False)
     job_description: Mapped[str] = mapped_column(Text, default="", nullable=False)
     additional_instructions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

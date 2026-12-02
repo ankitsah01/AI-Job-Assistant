@@ -1,6 +1,6 @@
 import { FormEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, FileUp, Plus, Send, SkipForward, Sparkles, Trash2 } from "lucide-react";
+import { CheckCircle2, ExternalLink, FileUp, Plus, Send, SkipForward, Sparkles, Trash2 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { api } from "../services/api";
 import type { ManualLeadInput, PdfLeadItem } from "../types";
@@ -8,6 +8,7 @@ import type { ManualLeadInput, PdfLeadItem } from "../types";
 const OUTCOME_STYLES: Record<PdfLeadItem["outcome"], string> = {
   sent: "bg-emerald-50 text-emerald-700",
   drafted: "bg-brand-50 text-brand-700",
+  apply_via_url: "bg-sky-50 text-sky-700",
   failed: "bg-red-50 text-red-700",
   invalid_email: "bg-amber-50 text-amber-800",
   not_eligible: "bg-amber-50 text-amber-800",
@@ -64,7 +65,7 @@ export function PdfLeadsPage() {
       setErrorMsg(null);
       setFile(null);
       setNotice(
-        `Processed "${batch.filename}": ${batch.total_extracted} leads analyzed, ${batch.drafts_created} eligible drafted, ${batch.sent_count} sent, ${batch.skipped_count} skipped/not-eligible, ${batch.failed_count} failed.`
+        `Processed "${batch.filename}": ${batch.total_extracted} matched leads analyzed, ${batch.drafts_created} email drafted, ${batch.sent_count} sent, ${batch.portal_count ?? 0} portal URL matches, ${batch.skipped_count} skipped/low-fit.`
       );
       invalidateAll();
     },
@@ -398,9 +399,9 @@ export function PdfLeadsPage() {
                 <div>
                   <h3 className="text-sm font-semibold text-slate-900">{batch.filename}</h3>
                   <p className="text-xs text-slate-500">
-                    Total: {batch.total_extracted} • Eligible Drafted: {batch.drafts_created} • Sent:{" "}
-                    {batch.sent_count} • Skipped/Ineligible: {batch.skipped_count} • Failed:{" "}
-                    {batch.failed_count}
+                    Matched: {batch.total_extracted} • Email Drafted: {batch.drafts_created} • Sent:{" "}
+                    {batch.sent_count} • Apply via Portal: {batch.portal_count ?? 0} • Skipped/Low-fit:{" "}
+                    {batch.skipped_count} • Failed: {batch.failed_count}
                   </p>
                 </div>
                 {batch.drafts_created > 0 && (
@@ -457,7 +458,7 @@ export function PdfLeadsPage() {
                           </div>
                           <p className="mt-0.5 text-slate-500">
                             {item.recruiter_name ? `HR: ${item.recruiter_name} • ` : ""}
-                            {item.hr_email || "No email"}
+                            {item.hr_email || (item.apply_url ? "Portal Application Link" : "No email")}
                           </p>
                         </div>
 
@@ -469,6 +470,17 @@ export function PdfLeadsPage() {
                           >
                             {item.outcome}
                           </span>
+                          {item.apply_url && (
+                            <a
+                              href={item.apply_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-700"
+                            >
+                              Apply on Portal
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
                           {item.email_subject && (
                             <button
                               type="button"

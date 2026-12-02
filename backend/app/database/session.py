@@ -47,6 +47,8 @@ def ensure_schema_extensions(target_engine) -> None:
         )
     if "eligibility_reason" not in existing:
         alter_statements.append("ALTER TABLE pdf_lead_items ADD COLUMN eligibility_reason TEXT")
+    if "apply_url" not in existing:
+        alter_statements.append("ALTER TABLE pdf_lead_items ADD COLUMN apply_url VARCHAR(1000)")
 
     if not alter_statements:
         return

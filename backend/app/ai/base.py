@@ -31,6 +31,7 @@ class ExtractedPdfLead(BaseModel):
     company_name: str = "Unknown Company"
     recruiter_name: Optional[str] = None
     hr_email: Optional[str] = None
+    apply_url: Optional[str] = None
     job_title: str = "Software Engineer"
     job_description: str = ""
     additional_instructions: Optional[str] = None

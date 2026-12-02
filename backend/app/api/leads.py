@@ -50,6 +50,7 @@ def _serialize_batch(db: Session, batch: PdfLeadBatch) -> dict:
                 "company_name": item.company_name,
                 "recruiter_name": item.recruiter_name,
                 "hr_email": item.hr_email,
+                "apply_url": item.apply_url,
                 "job_title": item.job_title,
                 "job_description": item.job_description,
                 "additional_instructions": item.additional_instructions,
@@ -69,6 +70,7 @@ def _serialize_batch(db: Session, batch: PdfLeadBatch) -> dict:
             }
         )
 
+    portal_count = sum(1 for item in items if item.outcome == "apply_via_url")
     return {
         "id": batch.id,
         "filename": batch.filename,
@@ -77,6 +79,7 @@ def _serialize_batch(db: Session, batch: PdfLeadBatch) -> dict:
         "total_extracted": batch.total_extracted,
         "drafts_created": batch.drafts_created,
         "sent_count": batch.sent_count,
+        "portal_count": portal_count,
         "failed_count": batch.failed_count,
         "skipped_count": batch.skipped_count,
         "status": batch.status,

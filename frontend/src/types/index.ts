@@ -185,6 +185,7 @@ export interface PdfLeadItem {
   company_name: string;
   recruiter_name?: string | null;
   hr_email?: string | null;
+  apply_url?: string | null;
   job_title: string;
   job_description?: string;
   additional_instructions?: string | null;
@@ -203,6 +204,7 @@ export interface PdfLeadItem {
     | "skipped_duplicate"
     | "skipped_cooldown"
     | "not_eligible"
+    | "apply_via_url"
     | "skipped";
   detail?: string | null;
   email_subject?: string | null;
@@ -228,6 +230,7 @@ export interface PdfLeadBatch {
   total_extracted: number;
   drafts_created: number;
   sent_count: number;
+  portal_count?: number;
   failed_count: number;
   skipped_count: number;
   status: string;

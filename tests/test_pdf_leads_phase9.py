@@ -375,3 +375,70 @@ async def test_process_lead_pdf_regex_fallback_and_mailto_links(db_session, tmp_
     assert len(items) == 1
     assert items[0].hr_email == "talent@sheetcorp.io"
     assert items[0].eligibility_status == "eligible"
+
+
+@pytest.mark.anyio
+async def test_process_iris_style_job_sheet_filters_profile_and_extracts_urls(
+    db_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    create_resume_version(
+        db=db_session,
+        actor="ankitraj727706@gmail.com",
+        original_filename="Ankit_Raj_Resume.pdf",
+        content=_make_pdf("Ankit Raj\nJava, Spring Boot, FastAPI, PostgreSQL"),
+        version_name="Backend Resume",
+        category="backend",
+        is_default=True,
+    )
+    db_session.commit()
+
+    doc = fitz.open()
+    page = doc.new_page()
+    rows = [
+        ("Company", "Role", "Domain", "Apply", "Added", None),
+        ("Parspec", "Software Engineer - 1 (Backend)", "Software engineering", "Apply ->", "19 Nov 2026", "https://irisjobs.live/parspec-backend"),
+        ("Rubrik", "Software Engineer - Winter Intern", "Software engineering", "Apply ->", "21 Nov 2026", "https://irisjobs.live/rubrik-intern"),
+        ("Capco", "Senior Principal Architect", "Software engineering", "Apply ->", "24 Nov 2026", "https://irisjobs.live/capco-senior"),
+        ("Xometry", "Accounts Payable Specialist", "Finance & accounting", "Apply ->", "16 Nov 2026", "https://irisjobs.live/xometry-fin"),
+        ("CloudCraft", "Java Full Stack Developer", "Software engineering", "Apply ->", "25 Nov 2026", "mailto:jobs@cloudcraft.io"),
+        ("Stripe", "Software Engineer, New Grad", "Software engineering", "Apply ->", "21 Nov 2026", "https://irisjobs.live/stripe-newgrad"),
+    ]
+    for idx, (comp, role, dom, app_txt, added, link_uri) in enumerate(rows):
+        y = 72 + idx * 24
+        page.insert_text((40, y), comp)
+        page.insert_text((150, y), role)
+        page.insert_text((340, y), dom)
+        page.insert_text((450, y), app_txt)
+        page.insert_text((510, y), added)
+        if link_uri:
+            page.insert_link(
+                {
+                    "kind": fitz.LINK_URI,
+                    "from": fitz.Rect(445, y - 10, 495, y + 6),
+                    "uri": link_uri,
+                }
+            )
+
+    sheet_pdf = doc.tobytes()
+    batch = await process_lead_pdf(
+        db=db_session,
+        filename="Bengaluru_jobs.pdf",
+        content=sheet_pdf,
+        actor="ankitraj727706@gmail.com",
+        auto_send=False,
+        provider=FakeLeadAIProvider(),
+        mx_checker=lambda domain: domain == "cloudcraft.io",
+    )
+
+    # Finance and Senior roles filtered out; 4 profile-matched roles kept (3 portal URLs + 1 email)
+    assert batch.total_extracted == 4
+    assert batch.drafts_created == 1
+    items = db_session.scalars(
+        select(PdfLeadItem).where(PdfLeadItem.batch_id == batch.id).order_by(PdfLeadItem.id.asc())
+    ).all()
+    outcomes = {i.company_name: (i.outcome, i.apply_url, i.hr_email) for i in items}
+    assert outcomes["CloudCraft"] == ("drafted", None, "jobs@cloudcraft.io")
+    assert outcomes["Parspec"] == ("apply_via_url", "https://irisjobs.live/parspec-backend", None)
+    assert outcomes["Rubrik"] == ("apply_via_url", "https://irisjobs.live/rubrik-intern", None)
+    assert outcomes["Stripe"] == ("apply_via_url", "https://irisjobs.live/stripe-newgrad", None)
