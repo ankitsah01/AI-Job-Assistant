@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ClipboardList,
   FileText,
+  FileUp,
   LayoutDashboard,
   LogOut,
   Mail,
@@ -23,6 +24,7 @@ interface SidebarProps {
 const navItems = [
   { to: "/", label: "Overview", icon: LayoutDashboard, end: true },
   { to: "/jobs", label: "Job Opportunities", icon: Briefcase },
+  { to: "/pdf-apply", label: "PDF Bulk Apply", icon: FileUp },
   { to: "/gmail", label: "Gmail Inbox", icon: Mail },
   { to: "/matching", label: "AI Job Matching", icon: Sparkles },
   { to: "/approvals", label: "Pending Approvals", icon: CheckCircle2 },

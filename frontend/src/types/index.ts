@@ -178,3 +178,36 @@ export interface ListResponse<T> {
   items: T[];
   total: number;
 }
+
+export interface PdfLeadItem {
+  id: number;
+  batch_id: number;
+  company_name: string;
+  recruiter_name?: string | null;
+  hr_email?: string | null;
+  job_title: string;
+  additional_instructions?: string | null;
+  job_id?: number | null;
+  application_id?: number | null;
+  outcome: "drafted" | "sent" | "failed" | "invalid_email" | "skipped_duplicate" | "skipped_cooldown";
+  detail?: string | null;
+  email_subject?: string | null;
+  email_body?: string | null;
+  application_status?: string | null;
+  created_at: string;
+}
+
+export interface PdfLeadBatch {
+  id: number;
+  filename: string;
+  mode: "review" | "auto_send";
+  resume_id?: number | null;
+  total_extracted: number;
+  drafts_created: number;
+  sent_count: number;
+  failed_count: number;
+  skipped_count: number;
+  status: string;
+  created_at: string;
+  items: PdfLeadItem[];
+}

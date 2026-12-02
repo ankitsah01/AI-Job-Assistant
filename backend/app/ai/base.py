@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List
+from typing import List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,23 @@ class EmailDraftResult(BaseModel):
     referenced_experience: List[str] = Field(default_factory=list)
 
 
+class ExtractedPdfLead(BaseModel):
+    """Single company application lead extracted from an uploaded PDF."""
+
+    company_name: str
+    recruiter_name: Optional[str] = None
+    hr_email: Optional[str] = None
+    job_title: str = "Software Engineer"
+    job_description: str = ""
+    additional_instructions: Optional[str] = None
+
+
+class PdfLeadExtractionResult(BaseModel):
+    """Structured extraction output for multi-company lead PDFs."""
+
+    leads: List[ExtractedPdfLead] = Field(default_factory=list)
+
+
 class AIProvider(ABC):
     """Abstract interface allowing Gemini initially and Claude/OpenAI later."""
 
@@ -37,3 +54,7 @@ class AIProvider(ABC):
         self, profile_context: dict, job_context: dict, analysis: JobAnalysisResult
     ) -> EmailDraftResult:
         """Generate a personalized job application email strictly grounded in profile data."""
+
+    async def extract_leads_from_pdf(self, document_text: str) -> PdfLeadExtractionResult:
+        """Extract structured company, recruiter, email, and role records from PDF text."""
+        raise NotImplementedError("extract_leads_from_pdf is not implemented for this provider.")

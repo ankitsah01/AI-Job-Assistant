@@ -3,7 +3,19 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import ai_routes, applications, auth, dashboard, gmail, health, jobs, profile, resumes, templates
+from app.api import (
+    ai_routes,
+    applications,
+    auth,
+    dashboard,
+    gmail,
+    health,
+    jobs,
+    leads,
+    profile,
+    resumes,
+    templates,
+)
 from app.config import settings
 from app.database.seed import seed_initial_data
 from app.database.session import Base, SessionLocal, engine
@@ -52,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(applications.router)
     app.include_router(templates.router)
     app.include_router(dashboard.router)
+    app.include_router(leads.router)
 
     return app
 

@@ -8,6 +8,7 @@ import { JobsPage } from "./pages/JobsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MatchingPage } from "./pages/MatchingPage";
 import { OverviewPage } from "./pages/OverviewPage";
+import { PdfLeadsPage } from "./pages/PdfLeadsPage";
 import { ResumesPage } from "./pages/ResumesPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { TemplatesPage } from "./pages/TemplatesPage";
@@ -40,6 +41,7 @@ export function App() {
         <Route element={<Layout userEmail={user.email} onLogout={() => void logout()} />}>
           <Route path="/" element={<OverviewPage />} />
           <Route path="/jobs" element={<JobsPage />} />
+          <Route path="/pdf-apply" element={<PdfLeadsPage />} />
           <Route path="/gmail" element={<GmailInboxPage />} />
           <Route path="/matching" element={<MatchingPage />} />
           <Route path="/approvals" element={<ApprovalsPage />} />

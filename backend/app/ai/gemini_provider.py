@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi import HTTPException, status
 
-from app.ai.base import AIProvider, EmailDraftResult, JobAnalysisResult
+from app.ai.base import AIProvider, EmailDraftResult, JobAnalysisResult, PdfLeadExtractionResult
 from app.config import settings
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -90,14 +90,16 @@ class GeminiProvider(AIProvider):
         self, profile_context: dict, job_context: dict, analysis: JobAnalysisResult
     ) -> EmailDraftResult:
         prompt = (
-            "Write a natural, professional, concise job application email.\n"
+            "Write a natural, professional, persuasive, concise job application email.\n"
             "Strict accuracy rules:\n"
             "1. Mention the exact company_name and job_title.\n"
-            "2. Reference ONLY skills, experience (e.g. DRDO ISSA internship, Madhav Immigration Pvt. Ltd.), "
-            "and projects actually present in Candidate Context.\n"
-            "3. NEVER invent metrics, certifications, years of experience, or unverified skills.\n"
-            "4. Include candidate GitHub, Portfolio, and LinkedIn links in the sign-off when provided.\n"
-            "5. Return ONLY valid JSON with keys: subject (str), body (str), highlighted_skills (list of str), "
+            "2. If recruiter_name is provided in Job Context, greet them by name (e.g. 'Dear <name>,'); otherwise use 'Dear Hiring Team,'.\n"
+            "3. Follow any additional_instructions in Job Context when accurate and safe.\n"
+            "4. Reference ONLY skills, experience (e.g. DRDO ISSA internship, Madhav Immigration Pvt. Ltd., Global Factory 365), "
+            "and projects (e.g. Bharat AI Wealth, AI Knowledge Assistant) actually present in Candidate Context.\n"
+            "5. NEVER invent metrics, certifications, years of experience, or unverified skills.\n"
+            "6. Include candidate Phone, GitHub, Portfolio, and LinkedIn links in the sign-off when provided.\n"
+            "7. Return ONLY valid JSON with keys: subject (str), body (str), highlighted_skills (list of str), "
             "referenced_experience (list of str).\n\n"
             f"Candidate Context:\n{json.dumps(profile_context, ensure_ascii=False)}\n\n"
             f"Job Context:\n{json.dumps(job_context, ensure_ascii=False)}\n\n"
@@ -105,6 +107,21 @@ class GeminiProvider(AIProvider):
         )
         raw = await self._generate_json(prompt)
         return EmailDraftResult.model_validate(raw)
+
+    async def extract_leads_from_pdf(self, document_text: str) -> PdfLeadExtractionResult:
+        prompt = (
+            "Extract ALL job application leads from the following document text.\n"
+            "Rules:\n"
+            "- Carefully map each email address to the exact company_name and job_title it belongs to.\n"
+            "- Extract recruiter_name, job_description, and additional_instructions if present (null or empty if absent).\n"
+            "- Never invent emails, companies, or job details not present in the document.\n"
+            "- Return ONLY valid JSON with key 'leads': list of objects with keys "
+            "company_name (str), recruiter_name (str or null), hr_email (str or null), "
+            "job_title (str), job_description (str), additional_instructions (str or null).\n\n"
+            f"Document Text:\n{document_text[:15000]}"
+        )
+        raw = await self._generate_json(prompt)
+        return PdfLeadExtractionResult.model_validate(raw)
 
 
 def get_ai_provider() -> AIProvider:

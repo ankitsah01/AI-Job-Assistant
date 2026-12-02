@@ -9,6 +9,7 @@ import type {
   JobOpportunity,
   ListResponse,
   OverviewMetrics,
+  PdfLeadBatch,
   ResumeVersion,
 } from "../types";
 
@@ -170,5 +171,17 @@ export const api = {
     request<EmailTemplate>("/api/templates", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  // PDF Lead Bulk Apply (Phase 1)
+  getLeadBatches: () => request<ListResponse<PdfLeadBatch>>("/api/leads/batches"),
+  uploadLeadPdf: (formData: FormData) =>
+    request<PdfLeadBatch>("/api/leads/upload-pdf", {
+      method: "POST",
+      body: formData,
+    }),
+  sendLeadBatchAll: (batchId: number) =>
+    request<PdfLeadBatch>(`/api/leads/batches/${batchId}/send-all`, {
+      method: "POST",
     }),
 };

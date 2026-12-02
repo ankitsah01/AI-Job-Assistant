@@ -5,6 +5,7 @@ from app.models.enums import ApplicationStatus, ContactVerificationStatus
 from app.models.gmail_message import GmailMessage
 from app.models.job import JobOpportunity
 from app.models.oauth_token import OAuthToken
+from app.models.pdf_lead import PdfLeadBatch, PdfLeadItem
 from app.models.profile import CandidateProfile
 from app.models.resume import ResumeFile, ResumeVersion
 
@@ -18,6 +19,8 @@ __all__ = [
     "GmailMessage",
     "JobOpportunity",
     "OAuthToken",
+    "PdfLeadBatch",
+    "PdfLeadItem",
     "ResumeFile",
     "ResumeVersion",
 ]

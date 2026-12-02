@@ -30,6 +30,9 @@ def configure_test_settings(monkeypatch):
     monkeypatch.setattr(settings, "token_encryption_key", Fernet.generate_key().decode("utf-8"))
     monkeypatch.setattr(settings, "gmail_send_enabled", True)
     monkeypatch.setattr(settings, "enable_background_scheduler", False)
+    monkeypatch.setattr(settings, "google_client_id", "")
+    monkeypatch.setattr(settings, "google_client_secret", "")
+    monkeypatch.setattr(settings, "gemini_api_key", "")
 
 
 @pytest.fixture()
