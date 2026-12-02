@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
-from typing import Optional
+from typing import List, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.session import Base
@@ -57,6 +57,12 @@ class PdfLeadItem(Base):
     application_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("applications.id", ondelete="SET NULL"), nullable=True
     )
+
+    relevance_score: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    matched_skills: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    missing_skills: Mapped[List[str]] = mapped_column(JSON, default=list, nullable=False)
+    eligibility_status: Mapped[str] = mapped_column(String(50), default="pending", nullable=False)
+    eligibility_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     outcome: Mapped[str] = mapped_column(String(50), nullable=False)
     detail: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

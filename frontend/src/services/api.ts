@@ -8,6 +8,7 @@ import type {
   GmailSyncSummary,
   JobOpportunity,
   ListResponse,
+  ManualLeadInput,
   OverviewMetrics,
   PdfLeadBatch,
   ResumeVersion,
@@ -179,6 +180,23 @@ export const api = {
     request<PdfLeadBatch>("/api/leads/upload-pdf", {
       method: "POST",
       body: formData,
+    }),
+  submitManualLeads: (payload: {
+    leads: ManualLeadInput[];
+    auto_send: boolean;
+    resume_id?: number | null;
+  }) =>
+    request<PdfLeadBatch>("/api/leads/submit-manual", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  sendSingleLeadItem: (itemId: number) =>
+    request<PdfLeadBatch>(`/api/leads/items/${itemId}/send`, {
+      method: "POST",
+    }),
+  skipSingleLeadItem: (itemId: number) =>
+    request<PdfLeadBatch>(`/api/leads/items/${itemId}/skip`, {
+      method: "POST",
     }),
   sendLeadBatchAll: (batchId: number) =>
     request<PdfLeadBatch>(`/api/leads/batches/${batchId}/send-all`, {

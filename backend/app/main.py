@@ -18,7 +18,7 @@ from app.api import (
 )
 from app.config import settings
 from app.database.seed import seed_initial_data
-from app.database.session import Base, SessionLocal, engine
+from app.database.session import Base, SessionLocal, engine, ensure_schema_extensions
 from app.services.scheduler import start_scheduler, stop_scheduler
 from app.utils.logging import setup_logging
 
@@ -27,6 +27,7 @@ from app.utils.logging import setup_logging
 async def lifespan(_app: FastAPI):
     setup_logging()
     Base.metadata.create_all(bind=engine)
+    ensure_schema_extensions(engine)
     db = SessionLocal()
     try:
         seed_initial_data(db)

@@ -18,9 +18,16 @@ from app.gmail.oauth import GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE
 from app.models.application import Application
 from app.models.enums import ApplicationStatus
 from app.models.oauth_token import OAuthToken
+from app.models.pdf_lead import PdfLeadItem
 from app.resume.service import create_resume_version
 from app.services.crypto_service import encrypt_secret
-from app.services.pdf_lead_service import process_lead_pdf, send_batch_pending_applications
+from app.services.pdf_lead_service import (
+    process_lead_pdf,
+    process_manual_leads,
+    send_batch_pending_applications,
+    send_single_lead_item,
+    skip_single_lead_item,
+)
 
 
 def _make_pdf(text: str) -> bytes:
@@ -32,6 +39,16 @@ def _make_pdf(text: str) -> bytes:
 
 class FakeLeadAIProvider(AIProvider):
     async def analyze_job(self, profile_context: dict, job_context: dict) -> JobAnalysisResult:
+        if "Senior Principal Architect" in job_context.get("job_title", ""):
+            return JobAnalysisResult(
+                relevance_score=32,
+                matched_skills=["Java"],
+                missing_skills=["Kubernetes", "Terraform"],
+                experience_compatibility="Requires 8+ years experience",
+                location_compatibility="Compatible",
+                recommendation="Requires senior experience beyond fresher/0-2yr profile.",
+                should_apply=False,
+            )
         return JobAnalysisResult(
             relevance_score=88,
             matched_skills=["Java", "Spring Boot", "FastAPI"],
@@ -216,3 +233,92 @@ def test_leads_endpoints_require_auth_and_list_batches(client):
     listed = client.get("/api/leads/batches")
     assert listed.status_code == 200
     assert listed.json() == {"items": [], "total": 0}
+
+
+@pytest.mark.anyio
+async def test_manual_leads_eligibility_and_one_by_one_send(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    create_resume_version(
+        db=db_session,
+        actor="ankitraj727706@gmail.com",
+        original_filename="Ankit_Raj_Resume.pdf",
+        content=_make_pdf("Ankit Raj\nJava, Spring Boot, FastAPI, PostgreSQL"),
+        version_name="Backend Resume",
+        category="backend",
+        is_default=True,
+    )
+    db_session.add(
+        OAuthToken(
+            provider="gmail",
+            account_email="ankitrajsah727706@gmail.com",
+            encrypted_access_token=encrypt_secret("valid-access"),
+            encrypted_refresh_token=encrypt_secret("valid-refresh"),
+            scopes=[GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE],
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+    )
+    db_session.commit()
+
+    leads = [
+        ExtractedPdfLead(
+            company_name="Nimbus Backend",
+            recruiter_name="Asha",
+            hr_email="asha@nimbus.io",
+            job_title="Java Backend Developer",
+            job_description="Java, Spring Boot, PostgreSQL microservices.",
+        ),
+        ExtractedPdfLead(
+            company_name="Vertex Cloud",
+            recruiter_name="Raj",
+            hr_email="raj@vertex.io",
+            job_title="Senior Principal Architect",
+            job_description="8+ years Kubernetes & Terraform architect.",
+        ),
+        ExtractedPdfLead(
+            company_name="SkipWorks",
+            recruiter_name="Neha",
+            hr_email="neha@skipworks.io",
+            job_title="Backend Engineer",
+            job_description="Spring Boot and REST APIs.",
+        ),
+    ]
+
+    batch = await process_manual_leads(
+        db=db_session,
+        leads=leads,
+        actor="ankitraj727706@gmail.com",
+        auto_send=False,
+        provider=FakeLeadAIProvider(),
+        mx_checker=lambda _domain: True,
+    )
+
+    assert batch.total_extracted == 3
+    assert batch.drafts_created == 2
+    assert batch.skipped_count == 1  # Vertex Cloud marked ineligible
+
+    items = db_session.scalars(
+        select(PdfLeadItem).where(PdfLeadItem.batch_id == batch.id).order_by(PdfLeadItem.id.asc())
+    ).all()
+    assert items[0].eligibility_status == "eligible"
+    assert items[0].relevance_score == 88
+    assert items[1].eligibility_status == "ineligible"
+    assert items[1].outcome == "not_eligible"
+    assert items[1].relevance_score == 32
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "msg-single-1", "threadId": "thr-single-1"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        after_send = send_single_lead_item(
+            db=db_session,
+            item_id=items[0].id,
+            actor="ankitraj727706@gmail.com",
+            http_client=mock_client,
+            mx_checker=lambda _domain: True,
+        )
+    assert after_send.sent_count == 1
+    assert after_send.drafts_created == 1
+
+    after_skip = skip_single_lead_item(db=db_session, item_id=items[2].id, actor="ankitraj727706@gmail.com")
+    assert after_skip.drafts_created == 0
+    assert after_skip.skipped_count == 2

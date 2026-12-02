@@ -186,15 +186,38 @@ export interface PdfLeadItem {
   recruiter_name?: string | null;
   hr_email?: string | null;
   job_title: string;
+  job_description?: string;
   additional_instructions?: string | null;
   job_id?: number | null;
   application_id?: number | null;
-  outcome: "drafted" | "sent" | "failed" | "invalid_email" | "skipped_duplicate" | "skipped_cooldown";
+  relevance_score?: number | null;
+  matched_skills: string[];
+  missing_skills: string[];
+  eligibility_status: string;
+  eligibility_reason?: string | null;
+  outcome:
+    | "drafted"
+    | "sent"
+    | "failed"
+    | "invalid_email"
+    | "skipped_duplicate"
+    | "skipped_cooldown"
+    | "not_eligible"
+    | "skipped";
   detail?: string | null;
   email_subject?: string | null;
   email_body?: string | null;
   application_status?: string | null;
   created_at: string;
+}
+
+export interface ManualLeadInput {
+  company_name: string;
+  recruiter_name?: string;
+  hr_email: string;
+  job_title: string;
+  job_description: string;
+  additional_instructions?: string;
 }
 
 export interface PdfLeadBatch {

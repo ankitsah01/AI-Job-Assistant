@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -74,33 +75,82 @@ async def _analyze_lead(
     profile_ctx: Dict[str, Any],
     lead: ExtractedPdfLead,
 ) -> JobAnalysisResult:
-    if lead.job_description.strip():
-        job_ctx = {
-            "company_name": lead.company_name,
-            "job_title": lead.job_title,
-            "description": lead.job_description[:5000],
-            "required_skills": extract_skills_from_text(lead.job_description),
-            "experience_requirement": None,
-            "location": None,
-            "work_mode": None,
-        }
-        return await ai.analyze_job(profile_ctx, job_ctx)
-
-    return JobAnalysisResult(
-        relevance_score=80,
-        matched_skills=list(profile_ctx.get("skills") or [])[:8],
-        missing_skills=[],
-        experience_compatibility="Aligned with candidate profile",
-        location_compatibility="Compatible",
-        recommendation="Direct lead from uploaded PDF.",
-        should_apply=True,
-    )
+    description = lead.job_description.strip() or (
+        f"Job Title: {lead.job_title}\nCompany: {lead.company_name}\n"
+        f"{lead.additional_instructions or ''}"
+    ).strip()
+    job_ctx = {
+        "company_name": lead.company_name,
+        "job_title": lead.job_title,
+        "description": description[:5000],
+        "required_skills": extract_skills_from_text(description),
+        "experience_requirement": None,
+        "location": None,
+        "work_mode": None,
+    }
+    return await ai.analyze_job(profile_ctx, job_ctx)
 
 
-async def process_lead_pdf(
+def _send_lead_item_record(
+    db: Session,
+    batch: PdfLeadBatch,
+    item: PdfLeadItem,
+    app_record: Application,
+    actor: str,
+    http_client: Optional[httpx.Client] = None,
+    mx_checker=None,
+) -> bool:
+    """Approve and send a single lead item's application, updating batch counters."""
+    was_drafted = item.outcome in {"drafted", "not_eligible"}
+    was_failed = item.outcome == "failed"
+    try:
+        if app_record.status != ApplicationStatus.APPROVED.value:
+            approve_application(db, app_record.id, actor=actor, mx_checker=mx_checker)
+        send_approved_application(
+            db,
+            app_record.id,
+            actor=actor,
+            idempotency_key=f"pdf-batch-{batch.id}-item-{item.id}-{uuid.uuid4().hex[:8]}",
+            http_client=http_client,
+            mx_checker=mx_checker,
+        )
+        if was_drafted and batch.drafts_created > 0:
+            batch.drafts_created -= 1
+        elif was_failed and batch.failed_count > 0:
+            batch.failed_count -= 1
+        item.outcome = "sent"
+        item.detail = "Sent via Gmail with resume attached."
+        batch.sent_count += 1
+        return True
+    except HTTPException as exc:
+        if was_drafted and batch.drafts_created > 0:
+            batch.drafts_created -= 1
+        if not was_failed:
+            batch.failed_count += 1
+        item.outcome = "failed"
+        item.detail = str(exc.detail)
+        return False
+
+
+def _refresh_batch_status(batch: PdfLeadBatch) -> None:
+    if batch.failed_count > 0 and (batch.sent_count > 0 or batch.drafts_created > 0):
+        batch.status = "partial"
+    elif (
+        batch.failed_count > 0
+        and batch.sent_count == 0
+        and batch.drafts_created == 0
+        and batch.skipped_count == 0
+    ):
+        batch.status = "failed"
+    else:
+        batch.status = "completed"
+
+
+async def _process_leads_batch(
     db: Session,
     filename: str,
-    content: bytes,
+    sha256_hash: str,
+    leads: List[ExtractedPdfLead],
     actor: str,
     auto_send: bool = False,
     resume_id: Optional[int] = None,
@@ -108,14 +158,6 @@ async def process_lead_pdf(
     http_client: Optional[httpx.Client] = None,
     mx_checker=None,
 ) -> PdfLeadBatch:
-    """Parse an uploaded lead PDF, generate personalized emails, and optionally send via Gmail."""
-    extracted_text, sha256_hash = validate_and_parse_pdf(content)
-    if not extracted_text:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Uploaded PDF contains no readable text.",
-        )
-
     selected_resume = _resolve_resume_for_batch(db, resume_id, require_resume=auto_send)
     profile_ctx = build_profile_context(db)
     if selected_resume and selected_resume.extracted_text:
@@ -126,19 +168,17 @@ async def process_lead_pdf(
             )
 
     ai = provider or get_ai_provider()
-    extraction = await ai.extract_leads_from_pdf(extracted_text)
-
     batch = PdfLeadBatch(
         filename=filename[:255] or "leads.pdf",
         sha256_hash=sha256_hash,
         mode="auto_send" if auto_send else "review",
         resume_id=selected_resume.id if selected_resume else None,
-        total_extracted=len(extraction.leads),
+        total_extracted=len(leads),
     )
     db.add(batch)
     db.flush()
 
-    for lead in extraction.leads:
+    for lead in leads:
         company_name = lead.company_name.strip()[:200] or "Unknown Company"
         job_title = (lead.job_title or "Software Engineer").strip()[:200]
         norm_company = normalize_company_name(company_name)
@@ -161,6 +201,8 @@ async def process_lead_pdf(
                     job_title=job_title,
                     job_description=lead.job_description,
                     additional_instructions=lead.additional_instructions,
+                    eligibility_status="invalid_email",
+                    eligibility_reason="Missing or invalid email address, or domain MX check failed.",
                     outcome="invalid_email",
                     detail="Missing or invalid email address, or domain MX check failed.",
                 )
@@ -192,6 +234,8 @@ async def process_lead_pdf(
                     additional_instructions=lead.additional_instructions,
                     job_id=existing_job.id if existing_job else None,
                     application_id=existing_app.id if existing_app else None,
+                    eligibility_status="duplicate",
+                    eligibility_reason="Already discovered or applied for this company and role.",
                     outcome="skipped_duplicate",
                     detail="Duplicate application: already discovered or applied for this company and role.",
                 )
@@ -210,6 +254,8 @@ async def process_lead_pdf(
                     job_title=job_title,
                     job_description=lead.job_description,
                     additional_instructions=lead.additional_instructions,
+                    eligibility_status="cooldown",
+                    eligibility_reason=f"Company cooldown active ({cooldown_days} days).",
                     outcome="skipped_cooldown",
                     detail=f"Company cooldown active ({cooldown_days} days).",
                 )
@@ -218,6 +264,9 @@ async def process_lead_pdf(
 
         try:
             analysis = await _analyze_lead(ai, profile_ctx, lead)
+            is_eligible = bool(analysis.should_apply and analysis.relevance_score >= 50)
+            eligibility_status = "eligible" if is_eligible else "ineligible"
+
             job = JobOpportunity(
                 company_name=company_name,
                 normalized_company=norm_company,
@@ -228,7 +277,7 @@ async def process_lead_pdf(
                 job_url=f"pdf-upload://{batch.id}/{norm_company.replace(' ', '-')}",
                 source_type="pdf_upload",
                 hr_email=cleaned_email,
-                contact_source=f"Uploaded PDF: {batch.filename}",
+                contact_source=f"Uploaded Lead: {batch.filename}",
                 contact_verification_status=verification_status,
                 mx_valid=mx_valid,
                 status=ApplicationStatus.ANALYZED.value,
@@ -258,6 +307,11 @@ async def process_lead_pdf(
                 job_title=job_title,
             )
 
+            initial_app_status = (
+                ApplicationStatus.PENDING_APPROVAL.value
+                if is_eligible
+                else ApplicationStatus.SAVED_FOR_LATER.value
+            )
             app_record = Application(
                 job_id=job.id,
                 company_name=company_name,
@@ -269,10 +323,10 @@ async def process_lead_pdf(
                 email_subject=draft.subject.strip(),
                 email_body=draft.body.strip(),
                 resume_id=selected_resume.id if selected_resume else None,
-                status=ApplicationStatus.PENDING_APPROVAL.value,
+                status=initial_app_status,
             )
             db.add(app_record)
-            job.status = ApplicationStatus.PENDING_APPROVAL.value
+            job.status = initial_app_status
             db.flush()
 
             item = PdfLeadItem(
@@ -285,31 +339,35 @@ async def process_lead_pdf(
                 additional_instructions=lead.additional_instructions,
                 job_id=job.id,
                 application_id=app_record.id,
-                outcome="drafted",
+                relevance_score=analysis.relevance_score,
+                matched_skills=analysis.matched_skills,
+                missing_skills=analysis.missing_skills,
+                eligibility_status=eligibility_status,
+                eligibility_reason=analysis.recommendation,
+                outcome="drafted" if is_eligible else "not_eligible",
+                detail=(
+                    None
+                    if is_eligible
+                    else f"Not recommended ({analysis.relevance_score}/100): {analysis.recommendation}"
+                ),
             )
             db.add(item)
             db.flush()
 
-            if auto_send:
-                try:
-                    approve_application(db, app_record.id, actor=actor, mx_checker=mx_checker)
-                    send_approved_application(
+            if is_eligible:
+                batch.drafts_created += 1
+                if auto_send:
+                    _send_lead_item_record(
                         db,
-                        app_record.id,
+                        batch,
+                        item,
+                        app_record,
                         actor=actor,
-                        idempotency_key=f"pdf-batch-{batch.id}-item-{item.id}-{uuid.uuid4().hex[:8]}",
                         http_client=http_client,
                         mx_checker=mx_checker,
                     )
-                    item.outcome = "sent"
-                    item.detail = "Sent via Gmail with resume attached."
-                    batch.sent_count += 1
-                except HTTPException as exc:
-                    item.outcome = "failed"
-                    item.detail = str(exc.detail)
-                    batch.failed_count += 1
             else:
-                batch.drafts_created += 1
+                batch.skipped_count += 1
 
         except (ClaimValidationError, HTTPException, ValueError) as exc:
             detail_msg = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -323,18 +381,14 @@ async def process_lead_pdf(
                     job_title=job_title,
                     job_description=lead.job_description,
                     additional_instructions=lead.additional_instructions,
+                    eligibility_status="failed",
+                    eligibility_reason=detail_msg,
                     outcome="failed",
                     detail=detail_msg,
                 )
             )
 
-    if batch.failed_count > 0 and (batch.sent_count > 0 or batch.drafts_created > 0):
-        batch.status = "partial"
-    elif batch.failed_count > 0 and batch.sent_count == 0 and batch.drafts_created == 0 and batch.skipped_count == 0:
-        batch.status = "failed"
-    else:
-        batch.status = "completed"
-
+    _refresh_batch_status(batch)
     db.commit()
     db.refresh(batch)
 
@@ -357,6 +411,155 @@ async def process_lead_pdf(
     return batch
 
 
+async def process_lead_pdf(
+    db: Session,
+    filename: str,
+    content: bytes,
+    actor: str,
+    auto_send: bool = False,
+    resume_id: Optional[int] = None,
+    provider: Optional[AIProvider] = None,
+    http_client: Optional[httpx.Client] = None,
+    mx_checker=None,
+) -> PdfLeadBatch:
+    """Parse an uploaded lead PDF, evaluate eligibility, draft personalized emails, and optionally send."""
+    extracted_text, sha256_hash = validate_and_parse_pdf(content)
+    if not extracted_text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded PDF contains no readable text.",
+        )
+
+    ai = provider or get_ai_provider()
+    extraction = await ai.extract_leads_from_pdf(extracted_text)
+    return await _process_leads_batch(
+        db=db,
+        filename=filename,
+        sha256_hash=sha256_hash,
+        leads=extraction.leads,
+        actor=actor,
+        auto_send=auto_send,
+        resume_id=resume_id,
+        provider=ai,
+        http_client=http_client,
+        mx_checker=mx_checker,
+    )
+
+
+async def process_manual_leads(
+    db: Session,
+    leads: List[ExtractedPdfLead],
+    actor: str,
+    auto_send: bool = False,
+    resume_id: Optional[int] = None,
+    provider: Optional[AIProvider] = None,
+    http_client: Optional[httpx.Client] = None,
+    mx_checker=None,
+) -> PdfLeadBatch:
+    """Process one or more directly entered company leads (email, position, JD) using the same pipeline."""
+    if not leads:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provide at least one company lead.")
+    digest = hashlib.sha256(
+        "|".join(f"{l.company_name}:{l.hr_email}:{l.job_title}" for l in leads).encode("utf-8")
+    ).hexdigest()
+    label = f"Direct Entry ({len(leads)} lead{'s' if len(leads) != 1 else ''})"
+    return await _process_leads_batch(
+        db=db,
+        filename=label,
+        sha256_hash=digest,
+        leads=leads,
+        actor=actor,
+        auto_send=auto_send,
+        resume_id=resume_id,
+        provider=provider,
+        http_client=http_client,
+        mx_checker=mx_checker,
+    )
+
+
+def send_single_lead_item(
+    db: Session,
+    item_id: int,
+    actor: str,
+    http_client: Optional[httpx.Client] = None,
+    mx_checker=None,
+) -> PdfLeadBatch:
+    """Approve and send a single company lead item one-by-one."""
+    item = db.get(PdfLeadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead item not found.")
+    batch = db.get(PdfLeadBatch, item.batch_id)
+    if batch is None or not item.application_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No draft application linked to this lead.")
+
+    app_record = db.get(Application, item.application_id)
+    if app_record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application draft not found.")
+    if app_record.status in SENT_ACTIVE_STATUSES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Application already sent.")
+
+    sent = _send_lead_item_record(
+        db,
+        batch,
+        item,
+        app_record,
+        actor=actor,
+        http_client=http_client,
+        mx_checker=mx_checker,
+    )
+    if item.eligibility_status == "ineligible" and sent and batch.skipped_count > 0:
+        batch.skipped_count -= 1
+    _refresh_batch_status(batch)
+    db.commit()
+    db.refresh(batch)
+    if not sent:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=item.detail or "Failed to send.")
+    return batch
+
+
+def skip_single_lead_item(db: Session, item_id: int, actor: str) -> PdfLeadBatch:
+    """Skip a drafted lead item so it is excluded from bulk send."""
+    item = db.get(PdfLeadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead item not found.")
+    batch = db.get(PdfLeadBatch, item.batch_id)
+    if batch is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lead batch not found.")
+
+    if item.outcome == "sent":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cannot skip an already sent email.")
+
+    if item.outcome == "drafted" and batch.drafts_created > 0:
+        batch.drafts_created -= 1
+    elif item.outcome == "failed" and batch.failed_count > 0:
+        batch.failed_count -= 1
+
+    if item.outcome not in {"skipped", "skipped_duplicate", "skipped_cooldown"}:
+        batch.skipped_count += 1
+    item.outcome = "skipped"
+    item.detail = "Skipped manually by owner."
+
+    if item.application_id:
+        app_record = db.get(Application, item.application_id)
+        if app_record is not None and app_record.status not in SENT_ACTIVE_STATUSES:
+            app_record.status = ApplicationStatus.SKIPPED.value
+            job = db.get(JobOpportunity, app_record.job_id)
+            if job is not None:
+                job.status = ApplicationStatus.SKIPPED.value
+
+    _refresh_batch_status(batch)
+    db.commit()
+    db.refresh(batch)
+    log_audit_event(
+        db,
+        actor=actor,
+        action="pdf_lead_skipped",
+        entity_type="pdf_lead_item",
+        entity_id=str(item.id),
+    )
+    return batch
+
+
 def send_batch_pending_applications(
     db: Session,
     batch_id: int,
@@ -364,7 +567,7 @@ def send_batch_pending_applications(
     http_client: Optional[httpx.Client] = None,
     mx_checker=None,
 ) -> PdfLeadBatch:
-    """Approve and send all pending drafted applications inside a PDF lead batch."""
+    """Approve and send all eligible pending drafted applications inside a PDF lead batch."""
     batch = db.get(PdfLeadBatch, batch_id)
     if batch is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF lead batch not found.")
@@ -375,35 +578,22 @@ def send_batch_pending_applications(
     for item in items:
         if not item.application_id or item.outcome not in {"drafted", "failed"}:
             continue
+        if item.eligibility_status != "eligible":
+            continue
         app_record = db.get(Application, item.application_id)
         if app_record is None or app_record.status in SENT_ACTIVE_STATUSES:
             continue
-        try:
-            if app_record.status != ApplicationStatus.APPROVED.value:
-                approve_application(db, app_record.id, actor=actor, mx_checker=mx_checker)
-            send_approved_application(
-                db,
-                app_record.id,
-                actor=actor,
-                idempotency_key=f"pdf-batch-{batch.id}-send-{item.id}-{uuid.uuid4().hex[:8]}",
-                http_client=http_client,
-                mx_checker=mx_checker,
-            )
-            if item.outcome == "drafted" and batch.drafts_created > 0:
-                batch.drafts_created -= 1
-            elif item.outcome == "failed" and batch.failed_count > 0:
-                batch.failed_count -= 1
-            item.outcome = "sent"
-            item.detail = "Approved and sent via Gmail."
-            batch.sent_count += 1
-        except HTTPException as exc:
-            if item.outcome == "drafted":
-                if batch.drafts_created > 0:
-                    batch.drafts_created -= 1
-                batch.failed_count += 1
-            item.outcome = "failed"
-            item.detail = str(exc.detail)
+        _send_lead_item_record(
+            db,
+            batch,
+            item,
+            app_record,
+            actor=actor,
+            http_client=http_client,
+            mx_checker=mx_checker,
+        )
 
+    _refresh_batch_status(batch)
     db.commit()
     db.refresh(batch)
     return batch
