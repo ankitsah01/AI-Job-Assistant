@@ -10,6 +10,10 @@ from app.config import settings
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.5-flash")
+
+
 class GeminiProvider(AIProvider):
     """Google Gemini API provider using structured JSON output."""
 
@@ -20,7 +24,7 @@ class GeminiProvider(AIProvider):
         http_client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self.api_key = (api_key if api_key is not None else settings.gemini_api_key).strip()
-        self.model = (model if model is not None else settings.gemini_model).strip() or "gemini-2.5-flash"
+        self.model = (model if model is not None else settings.gemini_model).strip() or DEFAULT_GEMINI_MODEL
         self._http_client = http_client
 
     def _ensure_configured(self) -> None:
@@ -30,9 +34,23 @@ class GeminiProvider(AIProvider):
                 detail="GEMINI_API_KEY is not configured in .env.",
             )
 
+    async def _post_generate(self, model_name: str, payload: Dict[str, Any]) -> httpx.Response:
+        url = f"{GEMINI_API_BASE}/{model_name}:generateContent"
+        if self._http_client is not None:
+            return await self._http_client.post(
+                url,
+                params={"key": self.api_key},
+                json=payload,
+            )
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await client.post(
+                url,
+                params={"key": self.api_key},
+                json=payload,
+            )
+
     async def _generate_json(self, prompt: str) -> Dict[str, Any]:
         self._ensure_configured()
-        url = f"{GEMINI_API_BASE}/{self.model}:generateContent"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -41,29 +59,41 @@ class GeminiProvider(AIProvider):
             },
         }
 
-        if self._http_client is not None:
-            resp = await self._http_client.post(
-                url,
-                params={"key": self.api_key},
-                json=payload,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    url,
-                    params={"key": self.api_key},
-                    json=payload,
-                )
+        candidates = [self.model]
+        if self._http_client is None:
+            for fallback in FALLBACK_GEMINI_MODELS:
+                if fallback not in candidates:
+                    candidates.append(fallback)
 
+        resp: Optional[httpx.Response] = None
+        for idx, model_name in enumerate(candidates):
+            resp = await self._post_generate(model_name, payload)
+            if resp.status_code == 200:
+                break
+            if resp.status_code in {404, 429, 503} and idx < len(candidates) - 1:
+                continue
+            break
+
+        assert resp is not None
         if resp.status_code != 200:
+            err_msg = ""
+            try:
+                err_msg = resp.json().get("error", {}).get("message", "")
+            except Exception:
+                err_msg = ""
+            detail = f"Gemini API error ({resp.status_code})" + (f": {err_msg}" if err_msg else ".")
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Gemini API error ({resp.status_code}).",
+                detail=detail,
             )
 
         data = resp.json()
         try:
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            parts = data["candidates"][0]["content"]["parts"]
+            text = next(
+                (p["text"] for p in parts if not p.get("thought") and isinstance(p.get("text"), str)),
+                parts[-1]["text"],
+            )
             return json.loads(text)
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
             raise HTTPException(
