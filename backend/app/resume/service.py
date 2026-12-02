@@ -1,0 +1,168 @@
+import hashlib
+import uuid
+from pathlib import Path
+from typing import Optional, Tuple
+
+import fitz  # PyMuPDF
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.jobs.verification import extract_emails_from_text, extract_skills_from_text
+from app.models.profile import CandidateProfile
+from app.models.resume import ResumeFile, ResumeVersion
+from app.services.audit_service import log_audit_event
+
+
+def validate_and_parse_pdf(content: bytes) -> Tuple[str, str]:
+    """Verify PDF magic bytes, size limit, and extract text via PyMuPDF."""
+    max_bytes = settings.max_resume_size_mb * 1024 * 1024
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Resume exceeds {settings.max_resume_size_mb} MB limit.",
+        )
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file format. Only valid PDF files are accepted.",
+        )
+
+    try:
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            if doc.page_count < 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Uploaded PDF has no pages.",
+                )
+            pages_text = [page.get_text("text") for page in doc]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unable to parse PDF resume content.",
+        ) from exc
+
+    extracted_text = "\n".join(pages_text).strip()
+    sha256_hash = hashlib.sha256(content).hexdigest()
+    return extracted_text, sha256_hash
+
+
+def create_resume_version(
+    db: Session,
+    actor: str,
+    original_filename: str,
+    content: bytes,
+    version_name: str,
+    category: str = "general",
+    is_default: bool = False,
+) -> ResumeVersion:
+    extracted_text, sha256_hash = validate_and_parse_pdf(content)
+    extracted_skills = extract_skills_from_text(extracted_text)
+    extracted_emails = extract_emails_from_text(extracted_text)
+
+    stored_filename = f"{uuid.uuid4().hex}.pdf"
+    dest_path = settings.resumes_dir / stored_filename
+    dest_path.write_bytes(content)
+
+    has_existing = db.scalar(select(ResumeVersion.id).limit(1)) is not None
+    should_be_default = is_default or not has_existing
+
+    if should_be_default:
+        for existing in db.scalars(select(ResumeVersion).where(ResumeVersion.is_default.is_(True))).all():
+            existing.is_default = False
+
+    record = ResumeVersion(
+        version_name=version_name.strip()[:150] or Path(original_filename).stem[:150],
+        category=category.strip().lower()[:100] or "general",
+        original_filename=Path(original_filename).name[:255] or "resume.pdf",
+        stored_filename=stored_filename,
+        file_size_bytes=len(content),
+        sha256_hash=sha256_hash,
+        is_default=should_be_default,
+        extracted_text=extracted_text,
+        extracted_skills=extracted_skills,
+        extracted_profile={
+            "skills": extracted_skills,
+            "emails": extracted_emails,
+            "character_count": len(extracted_text),
+        },
+    )
+    db.add(record)
+    db.flush()
+    db.add(ResumeFile(resume_id=record.id, content=content))
+
+    if should_be_default:
+        profile = db.scalar(select(CandidateProfile).limit(1))
+        if profile is not None:
+            profile.primary_source_of_truth = "resume"
+
+    db.commit()
+    db.refresh(record)
+
+    log_audit_event(
+        db,
+        actor=actor,
+        action="resume_uploaded",
+        entity_type="resume",
+        entity_id=str(record.id),
+        details={"version_name": record.version_name, "is_default": record.is_default},
+    )
+    return record
+
+
+def set_default_resume(db: Session, resume_id: int, actor: str) -> ResumeVersion:
+    target = db.get(ResumeVersion, resume_id)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume not found.")
+
+    for existing in db.scalars(select(ResumeVersion).where(ResumeVersion.is_default.is_(True))).all():
+        existing.is_default = False
+
+    target.is_default = True
+    profile = db.scalar(select(CandidateProfile).limit(1))
+    if profile is not None:
+        profile.primary_source_of_truth = "resume"
+
+    db.commit()
+    db.refresh(target)
+    log_audit_event(
+        db,
+        actor=actor,
+        action="resume_set_default",
+        entity_type="resume",
+        entity_id=str(target.id),
+    )
+    return target
+
+
+def get_resume_file_path(resume: ResumeVersion) -> Path:
+    path = (settings.resumes_dir / resume.stored_filename).resolve()
+    resumes_root = settings.resumes_dir.resolve()
+    if resumes_root not in path.parents:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid resume path.")
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume PDF missing on disk.")
+    return path
+
+
+def get_resume_bytes(resume: ResumeVersion, db: Optional[Session] = None) -> bytes:
+    """Return PDF bytes from local storage or fall back to DB-stored bytes."""
+    path = (settings.resumes_dir / resume.stored_filename).resolve()
+    resumes_root = settings.resumes_dir.resolve()
+    if resumes_root not in path.parents:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid resume path.")
+    if path.exists():
+        return path.read_bytes()
+    if db is not None:
+        stored = db.get(ResumeFile, resume.id)
+        if stored is not None and stored.content:
+            return stored.content
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resume PDF missing from storage.")
