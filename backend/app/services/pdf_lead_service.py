@@ -355,35 +355,32 @@ def _fallback_leads_from_emails(extracted_text: str) -> List[ExtractedPdfLead]:
     return fallback
 
 
-async def _evaluate_and_draft_lead(
+async def _draft_lead_email(
     sem: asyncio.Semaphore,
     ai: AIProvider,
     profile_ctx: Dict[str, Any],
     lead: ExtractedPdfLead,
     company_name: str,
     job_title: str,
-    draft_email_flag: bool = True,
+    analysis: JobAnalysisResult,
+    description: str,
 ) -> Dict[str, Any]:
     async with sem:
-        analysis = await _analyze_lead(ai, profile_ctx, lead)
-        description = lead.job_description.strip() or f"Application for {job_title} at {company_name}."
-        draft: Optional[EmailDraftResult] = None
-        if draft_email_flag:
-            job_ctx = {
-                "company_name": company_name,
-                "job_title": job_title,
-                "recruiter_name": lead.recruiter_name,
-                "description": description[:5000],
-                "additional_instructions": lead.additional_instructions,
-                "required_skills": extract_skills_from_text(description),
-            }
-            draft = await ai.draft_email(profile_ctx, job_ctx, analysis)
-            validate_email_claims(
-                draft=draft,
-                profile_context=profile_ctx,
-                company_name=company_name,
-                job_title=job_title,
-            )
+        job_ctx = {
+            "company_name": company_name,
+            "job_title": job_title,
+            "recruiter_name": lead.recruiter_name,
+            "description": description[:5000],
+            "additional_instructions": lead.additional_instructions,
+            "required_skills": extract_skills_from_text(description),
+        }
+        draft = await ai.draft_email(profile_ctx, job_ctx, analysis)
+        validate_email_claims(
+            draft=draft,
+            profile_context=profile_ctx,
+            company_name=company_name,
+            job_title=job_title,
+        )
         return {"analysis": analysis, "draft": draft, "description": description}
 
 
@@ -545,22 +542,67 @@ async def _process_leads_batch(
             }
         )
 
-    sem = asyncio.Semaphore(5)
-    ai_results = await asyncio.gather(
-        *[
-            _evaluate_and_draft_lead(
-                sem=sem,
-                ai=ai,
-                profile_ctx=profile_ctx,
-                lead=entry["lead"],
-                company_name=entry["company_name"],
-                job_title=entry["job_title"],
-                draft_email_flag=entry["email_ready"],
+    ai_results: List[Any] = [None] * len(ready_for_ai)
+    if ready_for_ai:
+        descriptions: List[str] = []
+        batch_job_contexts: List[Dict[str, Any]] = []
+        for entry in ready_for_ai:
+            lead = entry["lead"]
+            company_name = entry["company_name"]
+            job_title = entry["job_title"]
+            description = lead.job_description.strip() or f"Application for {job_title} at {company_name}."
+            descriptions.append(description)
+            batch_job_contexts.append(
+                {
+                    "company_name": company_name,
+                    "job_title": job_title,
+                    "description": description[:5000],
+                    "required_skills": extract_skills_from_text(description),
+                    "experience_requirement": None,
+                    "location": None,
+                    "work_mode": None,
+                }
             )
-            for entry in ready_for_ai
-        ],
-        return_exceptions=True,
-    )
+
+        try:
+            analyses = await ai.analyze_jobs_batch(profile_ctx, batch_job_contexts)
+            if len(analyses) != len(ready_for_ai):
+                raise RuntimeError("Batch AI analysis returned unexpected result count.")
+        except Exception as exc:
+            analyses = [exc] * len(ready_for_ai)
+
+        sem = asyncio.Semaphore(2)
+        draft_indices: List[int] = []
+        draft_coros = []
+        for idx, (entry, analysis_or_exc) in enumerate(zip(ready_for_ai, analyses)):
+            if isinstance(analysis_or_exc, BaseException):
+                ai_results[idx] = analysis_or_exc
+                continue
+            if entry["email_ready"]:
+                draft_indices.append(idx)
+                draft_coros.append(
+                    _draft_lead_email(
+                        sem=sem,
+                        ai=ai,
+                        profile_ctx=profile_ctx,
+                        lead=entry["lead"],
+                        company_name=entry["company_name"],
+                        job_title=entry["job_title"],
+                        analysis=analysis_or_exc,
+                        description=descriptions[idx],
+                    )
+                )
+            else:
+                ai_results[idx] = {
+                    "analysis": analysis_or_exc,
+                    "draft": None,
+                    "description": descriptions[idx],
+                }
+
+        if draft_coros:
+            draft_results = await asyncio.gather(*draft_coros, return_exceptions=True)
+            for idx, res in zip(draft_indices, draft_results):
+                ai_results[idx] = res
 
     for entry, ai_res in zip(ready_for_ai, ai_results):
         lead = entry["lead"]
@@ -782,7 +824,24 @@ async def process_lead_pdf(
     mx_checker=None,
 ) -> PdfLeadBatch:
     """Parse an uploaded lead PDF or job sheet, filter to profile, evaluate eligibility, and draft/send."""
-    extracted_text, sha256_hash = extract_rich_lead_pdf(content)
+    max_bytes = settings.max_resume_size_mb * 1024 * 1024
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty.",
+        )
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"PDF exceeds {settings.max_resume_size_mb} MB limit.",
+        )
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file format. Only valid PDF files are accepted.",
+        )
+
+    sha256_hash = hashlib.sha256(content).hexdigest()
     profile_ctx = build_profile_context(db)
 
     sheet_rows = extract_sheet_rows_from_pdf(content)
@@ -796,6 +855,7 @@ async def process_lead_pdf(
     if sheet_leads:
         leads = sheet_leads
     else:
+        extracted_text, sha256_hash = extract_rich_lead_pdf(content)
         extraction = await ai.extract_leads_from_pdf(extracted_text, pdf_bytes=content)
         leads = extraction.leads or _fallback_leads_from_emails(extracted_text)
 

@@ -58,6 +58,25 @@ class PdfLeadExtractionResult(BaseModel):
     leads: List[ExtractedPdfLead] = Field(default_factory=list)
 
 
+class BatchJobAnalysisItem(BaseModel):
+    """Single item inside a batch AI fit evaluation response."""
+
+    index: int
+    relevance_score: int = Field(ge=0, le=100)
+    matched_skills: List[str] = Field(default_factory=list)
+    missing_skills: List[str] = Field(default_factory=list)
+    experience_compatibility: str = "Compatible"
+    location_compatibility: str = "Compatible"
+    recommendation: str = ""
+    should_apply: bool = True
+
+
+class BatchJobAnalysisResult(BaseModel):
+    """Batch AI job evaluation response for multiple roles in a single call."""
+
+    results: List[BatchJobAnalysisItem] = Field(default_factory=list)
+
+
 class AIProvider(ABC):
     """Abstract interface allowing Gemini initially and Claude/OpenAI later."""
 
@@ -76,3 +95,12 @@ class AIProvider(ABC):
     ) -> PdfLeadExtractionResult:
         """Extract structured company, recruiter, email, and role records from PDF text or bytes."""
         raise NotImplementedError("extract_leads_from_pdf is not implemented for this provider.")
+
+    async def analyze_jobs_batch(
+        self, profile_context: dict, job_contexts: List[dict]
+    ) -> List[JobAnalysisResult]:
+        """Evaluate multiple jobs; subclasses may override for single-call batching."""
+        results: List[JobAnalysisResult] = []
+        for ctx in job_contexts:
+            results.append(await self.analyze_job(profile_context, ctx))
+        return results

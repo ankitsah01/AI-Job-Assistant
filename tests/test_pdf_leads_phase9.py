@@ -489,3 +489,55 @@ async def test_process_dense_3pt_sheet_without_per_row_links(db_session, tmp_pat
     assert [i.company_name for i in items] == ["Hevodata", "Parspec", "SuperApp"]
     assert all(i.outcome == "apply_via_url" for i in items)
     assert all(i.apply_url == "https://irisjobs.live" for i in items)
+
+
+@pytest.mark.anyio
+async def test_sheet_batch_uses_single_analyze_jobs_batch_call(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    create_resume_version(
+        db=db_session,
+        actor="ankitraj727706@gmail.com",
+        original_filename="Ankit_Raj_Resume.pdf",
+        content=_make_pdf("Ankit Raj\nJava, Spring Boot, FastAPI, Python, React, PostgreSQL"),
+        version_name="Backend Resume",
+        category="backend",
+        is_default=True,
+    )
+    db_session.commit()
+
+    class CountingBatchAIProvider(FakeLeadAIProvider):
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self.batch_sizes = []
+            self.direct_single_calls = 0
+
+        async def analyze_job(self, profile_context: dict, job_context: dict) -> JobAnalysisResult:
+            self.direct_single_calls += 1
+            return await super().analyze_job(profile_context, job_context)
+
+        async def analyze_jobs_batch(self, profile_context: dict, job_contexts: list) -> list:
+            self.batch_calls += 1
+            self.batch_sizes.append(len(job_contexts))
+            return [await super(CountingBatchAIProvider, self).analyze_job(profile_context, jc) for jc in job_contexts]
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((30, 30), "Try it free at irisjobs.live -> Bengaluru jobs, by domain", fontsize=5)
+    for i in range(30):
+        line = f"TechCorp{i} Software Engineer - Backend (Python FastAPI) Software engineering Apply -> 20 Nov 2026"
+        page.insert_text((30, 50 + i * 3.2), line, fontsize=2.5)
+
+    provider = CountingBatchAIProvider()
+    batch = await process_lead_pdf(
+        db=db_session,
+        filename="large_iris_sheet.pdf",
+        content=doc.tobytes(),
+        actor="ankitraj727706@gmail.com",
+        auto_send=False,
+        provider=provider,
+    )
+
+    assert batch.total_extracted == 25
+    assert provider.batch_calls == 1
+    assert provider.batch_sizes == [25]
+    assert provider.direct_single_calls == 0

@@ -5,7 +5,13 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import HTTPException, status
 
-from app.ai.base import AIProvider, EmailDraftResult, JobAnalysisResult, PdfLeadExtractionResult
+from app.ai.base import (
+    AIProvider,
+    BatchJobAnalysisResult,
+    EmailDraftResult,
+    JobAnalysisResult,
+    PdfLeadExtractionResult,
+)
 from app.config import settings
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -175,6 +181,76 @@ class GeminiProvider(AIProvider):
         if isinstance(raw, list):
             raw = {"leads": raw}
         return PdfLeadExtractionResult.model_validate(raw)
+
+    async def analyze_jobs_batch(
+        self, profile_context: dict, job_contexts: List[dict]
+    ) -> List[JobAnalysisResult]:
+        if not job_contexts:
+            return []
+        compact_profile = {
+            "education": profile_context.get("education"),
+            "experience_preference": profile_context.get("experience_preference"),
+            "skills": (profile_context.get("skills") or [])[:45],
+            "target_roles": profile_context.get("target_roles") or [],
+            "experience": [
+                {"organization": e.get("organization"), "role": e.get("role"), "duration": e.get("duration")}
+                for e in (profile_context.get("experience") or [])
+            ],
+        }
+        compact_jobs = [
+            {
+                "index": idx,
+                "company_name": j.get("company_name"),
+                "job_title": j.get("job_title"),
+                "description": str(j.get("description") or "")[:500],
+            }
+            for idx, j in enumerate(job_contexts)
+        ]
+        prompt = (
+            "You are a strict technical recruiting analyst. Evaluate ALL listed jobs against the candidate profile.\n"
+            "Rules:\n"
+            "- Only count skills and experience explicitly present in Candidate Profile.\n"
+            "- If a job requires >= 2+ years experience or unrelated senior/non-matching stack, set should_apply=false.\n"
+            "- For fresher/intern/associate/0-2yr Java, Spring Boot, Python, FastAPI, React, Full Stack, Backend, or AI Engineer roles, score accurately and set should_apply=true.\n"
+            "- Return ONLY valid JSON with key 'results': list of objects for EVERY input index with keys: "
+            "index (int), relevance_score (0-100 int), matched_skills (list of str), missing_skills (list of str), "
+            "experience_compatibility (str), location_compatibility (str), recommendation (str), should_apply (bool).\n\n"
+            f"Candidate Profile:\n{json.dumps(compact_profile, ensure_ascii=False)}\n\n"
+            f"Jobs:\n{json.dumps(compact_jobs, ensure_ascii=False)}"
+        )
+        raw = await self._generate_json(prompt)
+        if isinstance(raw, list):
+            raw = {"results": raw}
+        parsed = BatchJobAnalysisResult.model_validate(raw)
+        by_idx = {item.index: item for item in parsed.results}
+        output: List[JobAnalysisResult] = []
+        for idx in range(len(job_contexts)):
+            item = by_idx.get(idx)
+            if item is None:
+                output.append(
+                    JobAnalysisResult(
+                        relevance_score=65,
+                        matched_skills=[],
+                        missing_skills=[],
+                        experience_compatibility="Aligned",
+                        location_compatibility="Compatible",
+                        recommendation="Matched profile criteria from uploaded sheet.",
+                        should_apply=True,
+                    )
+                )
+            else:
+                output.append(
+                    JobAnalysisResult(
+                        relevance_score=item.relevance_score,
+                        matched_skills=item.matched_skills,
+                        missing_skills=item.missing_skills,
+                        experience_compatibility=item.experience_compatibility,
+                        location_compatibility=item.location_compatibility,
+                        recommendation=item.recommendation,
+                        should_apply=item.should_apply,
+                    )
+                )
+        return output
 
 
 def get_ai_provider() -> AIProvider:
