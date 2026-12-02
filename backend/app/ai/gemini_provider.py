@@ -151,13 +151,13 @@ class GeminiProvider(AIProvider):
         prompt = (
             "Extract ALL job application / company leads from the provided PDF document and extracted text.\n"
             "Rules:\n"
-            "- Carefully read tables, spreadsheets, lists, paragraphs, and mailto links.\n"
-            "- Map each HR / recruitment email address to the exact company_name and job_title it belongs to.\n"
+            "- Carefully read tables, spreadsheets, lists, paragraphs, mailto links, and application URLs.\n"
+            "- Map each HR/recruitment email (or apply_url if no email is present) to the exact company_name and job_title.\n"
             "- If a row has a company name and email without a specific role, set job_title to 'Software Engineer'.\n"
             "- Extract recruiter_name, job_description, and additional_instructions if present (null or empty if absent).\n"
             "- Never invent emails or companies not present in the document.\n"
             "- Return ONLY valid JSON with key 'leads': list of objects with keys "
-            "company_name (str), recruiter_name (str or null), hr_email (str or null), "
+            "company_name (str), recruiter_name (str or null), hr_email (str or null), apply_url (str or null), "
             "job_title (str), job_description (str), additional_instructions (str or null).\n\n"
             f"Extracted Text & Links:\n{document_text[:25000]}"
         )

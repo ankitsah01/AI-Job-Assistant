@@ -442,3 +442,50 @@ async def test_process_iris_style_job_sheet_filters_profile_and_extracts_urls(
     assert outcomes["Parspec"] == ("apply_via_url", "https://irisjobs.live/parspec-backend", None)
     assert outcomes["Rubrik"] == ("apply_via_url", "https://irisjobs.live/rubrik-intern", None)
     assert outcomes["Stripe"] == ("apply_via_url", "https://irisjobs.live/stripe-newgrad", None)
+
+
+@pytest.mark.anyio
+async def test_process_dense_3pt_sheet_without_per_row_links(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    create_resume_version(
+        db=db_session,
+        actor="ankitraj727706@gmail.com",
+        original_filename="Ankit_Raj_Resume.pdf",
+        content=_make_pdf("Ankit Raj\nJava, Spring Boot, FastAPI, PostgreSQL"),
+        version_name="Backend Resume",
+        category="backend",
+        is_default=True,
+    )
+    db_session.commit()
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((30, 30), "Try it free at irisjobs.live -> Bengaluru jobs, by domain", fontsize=5)
+    dense_lines = [
+        "Hevodata Associate Software Development Engineer (SDE) Intern Software engineering Apply -> 22 Sept 2026",
+        "Parspec Software Engineer - 1 (Backend) Software engineering Apply -> 19 Nov 2026",
+        "Capco Senior Principal Architect Software engineering Apply -> 24 Nov 2026",
+        "Xometry Accounts Payable Specialist Finance & accounting Apply -> 16 Nov 2026",
+        "SuperApp Software Engineer, Backend (Early Careers) Software engineering Apply -> 9 Nov 2026",
+        "Meesho Manager - Branding Other roles Apply -> 11 Nov 2026",
+    ]
+    for i, line in enumerate(dense_lines):
+        # Simulate ultra-dense 3pt-tall rows (250 rows/page) with no per-row link annotations
+        page.insert_text((30, 50 + i * 3.2), line, fontsize=2.5)
+
+    batch = await process_lead_pdf(
+        db=db_session,
+        filename="dense_iris_sheet.pdf",
+        content=doc.tobytes(),
+        actor="ankitraj727706@gmail.com",
+        auto_send=False,
+        provider=FakeLeadAIProvider(),
+    )
+
+    assert batch.total_extracted == 3
+    items = db_session.scalars(
+        select(PdfLeadItem).where(PdfLeadItem.batch_id == batch.id).order_by(PdfLeadItem.id.asc())
+    ).all()
+    assert [i.company_name for i in items] == ["Hevodata", "Parspec", "SuperApp"]
+    assert all(i.outcome == "apply_via_url" for i in items)
+    assert all(i.apply_url == "https://irisjobs.live" for i in items)

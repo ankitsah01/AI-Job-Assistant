@@ -127,6 +127,7 @@ def extract_rich_lead_pdf(content: bytes) -> Tuple[str, str]:
 def extract_sheet_rows_from_pdf(content: bytes) -> List[Dict[str, Any]]:
     """Extract column-separated table/sheet rows with matched mailto/https links from a PDF."""
     rows_out: List[Dict[str, Any]] = []
+    fallback_portal_url: Optional[str] = None
     try:
         with fitz.open(stream=content, filetype="pdf") as doc:
             for page in doc:
@@ -139,44 +140,75 @@ def extract_sheet_rows_from_pdf(content: bytes) -> List[Dict[str, Any]]:
                         page_links.append((y_mid, uri))
 
                 text_dict = page.get_text("dict")
-                raw_lines: List[Tuple[float, List[Tuple[float, str]]]] = []
+                # Cluster at span level so dense multi-hundred-row sheets (e.g. 3pt row height) never merge rows
+                raw_rows: List[Dict[str, Any]] = []
                 for block in text_dict.get("blocks", []):
                     if block.get("type") != 0:
                         continue
                     for line in block.get("lines", []):
-                        bbox = line.get("bbox") or (0, 0, 0, 0)
-                        y_mid = (bbox[1] + bbox[3]) / 2.0
-                        spans_text = "".join(
-                            str(s.get("text") or "") for s in line.get("spans", [])
-                        ).strip()
-                        if not spans_text:
-                            continue
-                        # Group segments that sit on the same horizontal row (±3.5pt)
-                        placed = False
-                        for row_y, segments in raw_lines:
-                            if abs(row_y - y_mid) <= 3.5:
-                                segments.append((bbox[0], spans_text))
-                                placed = True
-                                break
-                        if not placed:
-                            raw_lines.append((y_mid, [(bbox[0], spans_text)]))
+                        for span in line.get("spans", []):
+                            text = str(span.get("text") or "").strip()
+                            if not text:
+                                continue
+                            bbox = span.get("bbox") or (0, 0, 0, 0)
+                            x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+                            h = max(1.0, y1 - y0)
+                            y_mid = (y0 + y1) / 2.0
+                            font_size = float(span.get("size") or h)
 
-                raw_lines.sort(key=lambda item: item[0])
-                for row_y, segments in raw_lines:
-                    segments.sort(key=lambda s: s[0])
+                            placed = False
+                            for row in reversed(raw_rows):
+                                tol = max(1.0, min(row["h"], h) * 0.45)
+                                if abs(row["y_mid"] - y_mid) <= tol:
+                                    row["spans"].append((x0, x1, font_size, text))
+                                    placed = True
+                                    break
+                            if not placed:
+                                raw_rows.append(
+                                    {
+                                        "y_mid": y_mid,
+                                        "h": h,
+                                        "spans": [(x0, x1, font_size, text)],
+                                    }
+                                )
+
+                raw_rows.sort(key=lambda r: r["y_mid"])
+                for row in raw_rows:
+                    spans = sorted(row["spans"], key=lambda s: s[0])
                     cols: List[str] = []
-                    for _x, seg_text in segments:
-                        cols.append(seg_text)
+                    cur_col = ""
+                    prev_x1 = None
+                    for x0, x1, fsize, seg in spans:
+                        gap_threshold = max(2.0, fsize * 0.45)
+                        if prev_x1 is None:
+                            cur_col = seg
+                        elif (x0 - prev_x1) > gap_threshold:
+                            if cur_col.strip():
+                                cols.append(cur_col.strip())
+                            cur_col = seg
+                        else:
+                            cur_col = f"{cur_col} {seg}".strip()
+                        prev_x1 = max(prev_x1, x1) if prev_x1 is not None else x1
+                    if cur_col.strip():
+                        cols.append(cur_col.strip())
+
                     joined = " | ".join(cols)
+                    if not fallback_portal_url and "irisjobs.live" in joined.lower():
+                        fallback_portal_url = "https://irisjobs.live"
 
                     matched_mailto: Optional[str] = None
                     matched_url: Optional[str] = None
+                    best_url_dist = 1e9
+                    best_mail_dist = 1e9
+                    link_tol = max(2.5, row["h"] * 0.9)
                     for ly, uri in page_links:
-                        if abs(ly - row_y) <= 4.0:
-                            if uri.lower().startswith("mailto:") and not matched_mailto:
+                        dist = abs(ly - row["y_mid"])
+                        if dist <= link_tol:
+                            if uri.lower().startswith("mailto:") and dist < best_mail_dist:
+                                best_mail_dist = dist
                                 matched_mailto = uri[7:].split("?", 1)[0].strip().lower()
-                            elif uri.lower().startswith(("http://", "https://")) and not matched_url:
-                                # Ignore generic footer/banner links unless row has Apply/job context
+                            elif uri.lower().startswith(("http://", "https://")) and dist < best_url_dist:
+                                best_url_dist = dist
                                 matched_url = uri
 
                     emails_in_row = extract_emails_from_text(joined)
@@ -187,6 +219,7 @@ def extract_sheet_rows_from_pdf(content: bytes) -> List[Dict[str, Any]]:
                             "raw_text": joined,
                             "email": email,
                             "url": matched_url,
+                            "fallback_portal_url": fallback_portal_url,
                         }
                     )
     except Exception:

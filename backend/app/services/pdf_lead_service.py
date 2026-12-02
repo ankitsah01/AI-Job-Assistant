@@ -194,6 +194,33 @@ def _refresh_batch_status(batch: PdfLeadBatch) -> None:
         batch.status = "completed"
 
 
+DOMAIN_SUFFIX_RE = re.compile(
+    r"\b(Software engineering|Data & AI|Cloud,\s*DevOps\s*&\s*security|Sales\s*&\s*marketing|"
+    r"Product\s*&\s*project management|Customer success\s*&\s*operations|Finance\s*&\s*accounting|"
+    r"Hardware\s*&\s*core engineering|Design|HR\s*&\s*talent|Consulting|Risk\s*&\s*compliance|"
+    r"Internships\s*&\s*freshers|Other roles)\b",
+    re.I,
+)
+APPLY_DATE_TAIL_RE = re.compile(
+    r"\s+Apply(?:\s*→|\s*->)?(?:\s+\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})?\s*$",
+    re.I,
+)
+
+
+def _split_single_line_job(text: str) -> tuple[str, str, str]:
+    """Parse single-line row like 'Rubrik Software Engineer - Winter Intern Software engineering Apply -> 21 Nov 2026'."""
+    cleaned = APPLY_DATE_TAIL_RE.sub("", text).strip()
+    domain = ""
+    dom_match = DOMAIN_SUFFIX_RE.search(cleaned)
+    if dom_match:
+        domain = dom_match.group(1).strip()
+        cleaned = cleaned[: dom_match.start()].strip()
+    parts = cleaned.split(None, 1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip(), domain
+    return cleaned, "Software Engineer", domain
+
+
 def _build_leads_from_sheet_rows(
     sheet_rows: List[Dict[str, Any]],
     profile_ctx: Dict[str, Any],
@@ -202,8 +229,13 @@ def _build_leads_from_sheet_rows(
     """Convert structured job-sheet rows into profile-filtered ExtractedPdfLead items."""
     parsed: List[tuple[int, ExtractedPdfLead]] = []
     profile_skills = [str(s).lower() for s in (profile_ctx.get("skills") or []) if len(str(s)) > 2]
+    global_fallback_url = next(
+        (r.get("fallback_portal_url") for r in sheet_rows if r.get("fallback_portal_url")),
+        None,
+    )
 
     for row in sheet_rows:
+        raw_text = str(row.get("raw_text") or "")
         cols = [
             c.strip()
             for c in row.get("cols", [])
@@ -212,21 +244,36 @@ def _build_leads_from_sheet_rows(
             and not DATE_TOKEN_RE.match(c.strip())
         ]
         email = row.get("email")
-        url = row.get("url")
+        url = row.get("url") or (
+            global_fallback_url if "apply" in raw_text.lower() else None
+        )
         if not email and not url:
-            continue
-        if len(cols) < 2 and not email:
             continue
 
         joined_lower = " ".join(cols).lower()
         if "company" in joined_lower and "role" in joined_lower and "domain" in joined_lower:
             continue
-        if "irisjobs.live" in joined_lower or "curated by iris" in joined_lower:
+        if (
+            "irisjobs.live" in joined_lower
+            or "curated by iris" in joined_lower
+            or "bengaluru jobs, by domain" in joined_lower
+        ):
             continue
 
-        company_name = cols[0] if cols else "Company"
-        job_title = cols[1] if len(cols) > 1 else "Software Engineer"
-        domain = cols[2] if len(cols) > 2 else ""
+        if len(cols) >= 2:
+            company_name = cols[0]
+            job_title = cols[1]
+            domain = cols[2] if len(cols) > 2 else ""
+        elif len(cols) == 1:
+            if not email and not APPLY_DATE_TAIL_RE.search(raw_text) and not DOMAIN_SUFFIX_RE.search(raw_text):
+                continue
+            company_name, job_title, domain = _split_single_line_job(cols[0])
+        elif email:
+            company_name = email.split("@", 1)[1].split(".", 1)[0].title()
+            job_title = "Software Engineer"
+            domain = ""
+        else:
+            continue
 
         # If email exists directly, always keep it high priority
         if email:
